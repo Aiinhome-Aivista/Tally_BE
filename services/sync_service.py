@@ -58,6 +58,14 @@ class SyncService:
             request_payload = config.request_xml
             
             # Update log with request payload if available
+            import datetime as _dt_clean
+            cutoff_dt = _dt_clean.datetime.now() - _dt_clean.timedelta(days=3)
+            try:
+                self.db.query(SyncLog).filter(SyncLog.timestamp < cutoff_dt).delete(synchronize_session=False)
+                self.db.commit()
+            except Exception as _ce:
+                logger.debug(f"3-day log cleanup notice: {_ce}")
+
             log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
             if log_entry:
                 import datetime as _dt_init
@@ -81,7 +89,7 @@ class SyncService:
                 logger.info(f"Replaced {{LAST_ALTER_ID}} with {last_alter_id}")
 
             if "{END_ALTER_ID}" in request_payload:
-                end_alter_id_val = last_alter_id + 500
+                end_alter_id_val = 999999999
                 request_payload = request_payload.replace("{END_ALTER_ID}", str(end_alter_id_val))
                 logger.info(f"Replaced {{END_ALTER_ID}} with {end_alter_id_val}")
                 
@@ -202,6 +210,17 @@ class SyncService:
                     total_records += len(batch)
                     logger.info(f"[{entity_name}] Inserted batch of {len(batch)} records. Total: {total_records}")
                     entity_batches[entity_name] = []
+
+                    # Update live progress & committed ALTERID checkpoint after every 500-row batch
+                    log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
+                    if log_entry:
+                        log_entry.records_fetched = total_records
+                        log_entry.start_alter_id = prev_alter_id
+                        log_entry.end_alter_id = max_alter_id
+                        self.db.commit()
+                    if max_alter_id > (config.last_alter_id or 0):
+                        config.last_alter_id = max_alter_id
+                        local_db.commit()
             
             # Process remaining items in all entity batches
             for ename, batch in entity_batches.items():
@@ -245,19 +264,24 @@ class SyncService:
                 total_records += len(batch)
                 logger.info(f"[{ename}] Final batch of {len(batch)} records. Total: {total_records}")
                 
-            # Update last alter id in local SQLite config
+            # Update last alter id & last_sync_time in local SQLite config and remote sync_config
+            import datetime as _dt_sync
+            now_dt = _dt_sync.datetime.now()
+            config.last_sync_time = now_dt
             if max_alter_id > (config.last_alter_id or 0):
                 config.last_alter_id = max_alter_id
-                local_db.commit()
                 logger.info(f"Updated last_alter_id to {max_alter_id}")
-                try:
-                    from models import RemoteSyncConfig
-                    remote_cfg = self.db.query(RemoteSyncConfig).filter(RemoteSyncConfig.connection_name == config.connection_name).first()
-                    if remote_cfg:
+            local_db.commit()
+            try:
+                from models import RemoteSyncConfig
+                remote_cfg = self.db.query(RemoteSyncConfig).filter(RemoteSyncConfig.connection_name == config.connection_name).first()
+                if remote_cfg:
+                    remote_cfg.last_sync_time = now_dt
+                    if max_alter_id > (remote_cfg.last_alter_id or 0):
                         remote_cfg.last_alter_id = max_alter_id
-                        self.db.commit()
-                except Exception as e:
-                    logger.debug(f"Could not mirror last_alter_id to remote sync_config: {e}")
+                    self.db.commit()
+            except Exception as e:
+                logger.debug(f"Could not mirror last_alter_id to remote sync_config: {e}")
             
             # Log success
             log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()

@@ -405,6 +405,7 @@ def get_live_sync_status(local_db: Session = Depends(get_local_db)):
                     statuses[cname] = {
                         "status": latest_log.status,
                         "records_fetched": latest_log.records_fetched or 0,
+                        "last_alter_id": latest_log.end_alter_id or cfg.last_alter_id or 0,
                         "timestamp": latest_log.timestamp.isoformat() if latest_log.timestamp else None,
                     }
         except Exception as e:
@@ -835,8 +836,7 @@ def sync_progress(log_id: int, local_db: Session = Depends(get_local_db)):
                         "log_id": log_entry.id,
                         "status": log_entry.status,
                         "records_fetched": log_entry.records_fetched,
-                        "message": log_entry.message,
-                        "response_payload": log_entry.response_payload
+                        "message": log_entry.message
                     }
         except Exception:
             pass
@@ -851,8 +851,7 @@ def sync_progress(log_id: int, local_db: Session = Depends(get_local_db)):
                     "log_id": log_entry.id,
                     "status": log_entry.status,
                     "records_fetched": log_entry.records_fetched,
-                    "message": log_entry.message,
-                    "response_payload": log_entry.response_payload
+                    "message": log_entry.message
                 }
     except Exception:
         pass
