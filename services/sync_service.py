@@ -128,6 +128,7 @@ class SyncService:
             total_duplicates = 0
             total_failed = 0
             total_skipped = 0
+            batch_num = 0
             table_name_used = ""
             columns_count_used = 0
             sample_inserted = []
@@ -211,13 +212,24 @@ class SyncService:
                     logger.info(f"[{entity_name}] Inserted batch of {len(batch)} records. Total: {total_records}")
                     entity_batches[entity_name] = []
 
-                    # Update live progress & committed ALTERID checkpoint after every 500-row batch
                     log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
+                    batch_num += 1
+                    batch_log = SyncLog(
+                        connection_name=config.connection_name,
+                        status="SUCCESS",
+                        message=f"Batch #{batch_num}: {len(batch)} records saved (Total: {total_records:,})",
+                        records_fetched=len(batch),
+                        start_alter_id=prev_alter_id,
+                        end_alter_id=max_alter_id,
+                        start_time=log_entry.start_time if log_entry else _dt.datetime.now(),
+                        end_time=_dt.datetime.now(),
+                    )
+                    self.db.add(batch_log)
                     if log_entry:
                         log_entry.records_fetched = total_records
                         log_entry.start_alter_id = prev_alter_id
                         log_entry.end_alter_id = max_alter_id
-                        self.db.commit()
+                    self.db.commit()
                     if max_alter_id > (config.last_alter_id or 0):
                         config.last_alter_id = max_alter_id
                         local_db.commit()
