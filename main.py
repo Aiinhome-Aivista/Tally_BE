@@ -395,18 +395,43 @@ def get_live_sync_status(local_db: Session = Depends(get_local_db)):
             engine = get_engine_for_config(cfg, local_db)
             SessionTarget = sessionmaker(autocommit=False, autoflush=False, bind=engine)
             with SessionTarget() as tdb:
-                latest_log = (
+                latest_summary = (
+                    tdb.query(SyncLog)
+                    .filter(
+                        SyncLog.connection_name == cname,
+                        ~SyncLog.message.like("Batch #%"),
+                    )
+                    .order_by(SyncLog.id.desc())
+                    .first()
+                )
+                latest_any = (
                     tdb.query(SyncLog)
                     .filter(SyncLog.connection_name == cname)
                     .order_by(SyncLog.id.desc())
                     .first()
                 )
-                if latest_log:
+                target_log = latest_summary or latest_any
+                if target_log:
+                    records_val = target_log.records_fetched or 0
+                    alter_val = (latest_any.end_alter_id if latest_any and latest_any.end_alter_id else None) or target_log.end_alter_id or cfg.last_alter_id or 0
+                    if target_log.status == "IN_PROGRESS":
+                        from sqlalchemy import func
+                        batch_sum = (
+                            tdb.query(func.coalesce(func.sum(SyncLog.records_fetched), 0))
+                            .filter(
+                                SyncLog.connection_name == cname,
+                                SyncLog.id > target_log.id,
+                                SyncLog.message.like("Batch #%"),
+                            )
+                            .scalar()
+                        )
+                        if batch_sum:
+                            records_val = int(batch_sum)
                     statuses[cname] = {
-                        "status": latest_log.status,
-                        "records_fetched": latest_log.records_fetched or 0,
-                        "last_alter_id": latest_log.end_alter_id or cfg.last_alter_id or 0,
-                        "timestamp": latest_log.timestamp.isoformat() if latest_log.timestamp else None,
+                        "status": target_log.status,
+                        "records_fetched": records_val,
+                        "last_alter_id": alter_val,
+                        "timestamp": target_log.timestamp.isoformat() if target_log.timestamp else None,
                     }
         except Exception as e:
             logger.debug(f"live-status check skipped for {cname}: {e}")

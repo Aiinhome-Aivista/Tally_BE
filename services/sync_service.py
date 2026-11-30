@@ -367,6 +367,20 @@ class SyncService:
                 log_entry.end_alter_id = max_alter_id
                 log_entry.end_time = _dt.datetime.now()
                 log_entry.timestamp = func.now()
+                if total_records > 0:
+                    final_log = SyncLog(
+                        connection_name=log_entry.connection_name,
+                        status="SUCCESS",
+                        message=log_entry.message,
+                        records_fetched=log_entry.records_fetched,
+                        start_alter_id=log_entry.start_alter_id,
+                        end_alter_id=log_entry.end_alter_id,
+                        start_time=log_entry.start_time,
+                        end_time=log_entry.end_time,
+                        timestamp=log_entry.timestamp,
+                    )
+                    self.db.add(final_log)
+                    self.db.delete(log_entry)
                 self.db.commit()
             
             logger.info(f"Sync completed successfully. {total_records} records fetched and saved.")
