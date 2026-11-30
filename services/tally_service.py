@@ -21,7 +21,9 @@ class TallyService:
             return response.text
         except requests.exceptions.RequestException as e:
             logger.error(f"Error connecting to Tally: {e}")
-            raise Exception(f"Failed to connect to Tally at {self.url}. Is Tally running? Error: {e}")
+            raise Exception(
+                f"Cannot connect to Tally at {self.url}. Please make sure Tally Prime is running and XML/HTTP port is enabled. (Details: {e})"
+            )
 
     def _send_request_stream(self, xml_payload: str):
         """Sends a request to Tally and returns a streaming response to prevent memory issues."""

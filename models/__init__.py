@@ -55,8 +55,10 @@ class SyncLog(Base):
     status = Column(String(50)) # SUCCESS, ERROR
     message = Column(Text)
     records_fetched = Column(Integer, default=0)
-    request_payload = Column(Text().with_variant(LONGTEXT(), "mysql"), nullable=True)
-    response_payload = Column(Text().with_variant(LONGTEXT(), "mysql"), nullable=True)
+    start_alter_id = Column(Integer, nullable=True)
+    end_alter_id = Column(Integer, nullable=True)
+    start_time = Column(DateTime(timezone=True), nullable=True)
+    end_time = Column(DateTime(timezone=True), nullable=True)
 
 class TallyTableMetadata(Base):
     __tablename__ = "tally_table_metadata"

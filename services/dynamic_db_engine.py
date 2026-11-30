@@ -454,6 +454,8 @@ class DynamicDbEngine:
             conn.commit()
             logger.info(f"Successfully synced {inserted_count} inserted, {updated_count} updated to {dynamic_table.name}")
             return {
+                "table_name": dynamic_table.name,
+                "columns_count": len(dynamic_table.columns),
                 "inserted": inserted_count,
                 "updated": updated_count,
                 "duplicates": duplicates_count,

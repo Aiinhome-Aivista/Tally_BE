@@ -376,6 +376,7 @@ def get_config(local_db: Session = Depends(get_local_db)):
             "db_port": config.db_port,
             "db_username": config.db_username,
             "db_password": config.db_password,
+            "last_alter_id": config.last_alter_id or 0,
             "total_rows": total_rows
         })
     return result
@@ -737,9 +738,7 @@ def test_sync(test_data: Optional[TestConfigSchema] = None, local_db: Session = 
                     connection_name=conn_name,
                     status="SUCCESS",
                     message=msg,
-                    records_fetched=records_count,
-                    request_payload=test_data.request_xml[:50000] if test_data and test_data.request_xml else None,
-                    response_payload=response_text[:50000] if response_text else None
+                    records_fetched=records_count
                 )
                 mysql_db.add(log_entry)
                 mysql_db.commit()
@@ -755,9 +754,7 @@ def test_sync(test_data: Optional[TestConfigSchema] = None, local_db: Session = 
                 connection_name=test_data.connection_name if test_data else None,
                 status="ERROR",
                 message=str(e),
-                records_fetched=0,
-                request_payload=(test_data.request_xml[:50000] if test_data and test_data.request_xml else None),
-                response_payload=None
+                records_fetched=0
             )
             mysql_db.add(log_entry)
             mysql_db.commit()
@@ -921,31 +918,49 @@ def validate_mysql_config(config_data: MysqlConfigSchema):
         db_type = (config_data.db_type or "mysql").lower()
         
         if db_type == "sqlserver":
-            # Connect to master database first to create database if not exists
+            # Check if database already exists or needs to be created
             server_url = build_engine_url(db_type, config_data.host, config_data.port, config_data.username, config_data.password, "master")
             server_engine = _safe_create_engine(server_url, db_type=db_type, isolation_level="AUTOCOMMIT")
+            db_existed = False
             with server_engine.connect() as conn:
-                conn.execute(text(f"IF NOT EXISTS (SELECT name FROM sys.databases WHERE name = N'{config_data.database_name}') CREATE DATABASE [{config_data.database_name}]"))
+                exists_row = conn.execute(text(f"SELECT name FROM sys.databases WHERE name = N'{config_data.database_name}'")).fetchone()
+                db_existed = exists_row is not None
+                if not db_existed:
+                    conn.execute(text(f"CREATE DATABASE [{config_data.database_name}]"))
 
             # Now test connection to the specific database
             test_url = build_engine_url(db_type, config_data.host, config_data.port, config_data.username, config_data.password, config_data.database_name)
             test_engine = _safe_create_engine(test_url, db_type=db_type)
             with test_engine.connect() as conn:
                 pass # successful connection
-            return {"status": "SUCCESS", "message": "SQL Server Connection Successful & Database Ready"}
+            msg = (
+                f"Connected to existing SQL Server database '{config_data.database_name}'."
+                if db_existed
+                else f"New SQL Server database '{config_data.database_name}' created & connected!"
+            )
+            return {"status": "SUCCESS", "message": msg}
         else:
-            # Connect to MySQL server WITHOUT specifying database name first to create it if missing
+            # Connect to MySQL server WITHOUT specifying database name first to check/create it
             server_url = f"mysql+pymysql://{config_data.username}:{encoded_password}@{config_data.host}:{config_data.port}/"
             server_engine = sa_create_engine(server_url)
+            db_existed = False
             with server_engine.connect() as conn:
-                conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{config_data.database_name}`"))
+                exists_row = conn.execute(text(f"SHOW DATABASES LIKE '{config_data.database_name}'")).fetchone()
+                db_existed = exists_row is not None
+                if not db_existed:
+                    conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{config_data.database_name}`"))
 
             # Now test connection to the specific database
             test_url = f"mysql+pymysql://{config_data.username}:{encoded_password}@{config_data.host}:{config_data.port}/{config_data.database_name}"
             test_engine = sa_create_engine(test_url)
             with test_engine.connect() as conn:
                 pass # successful connection
-            return {"status": "SUCCESS", "message": "MySQL Connection Successful & Database Ready"}
+            msg = (
+                f"Connected to existing MySQL database '{config_data.database_name}'."
+                if db_existed
+                else f"New MySQL database '{config_data.database_name}' created & connected!"
+            )
+            return {"status": "SUCCESS", "message": msg}
     except OperationalError as e:
         raise HTTPException(status_code=400, detail=f"Connection failed: {str(e.orig)}")
     except Exception as e:

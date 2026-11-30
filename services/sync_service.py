@@ -59,8 +59,9 @@ class SyncService:
             
             # Update log with request payload if available
             log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
-            if request_payload and log_entry:
-                log_entry.request_payload = request_payload[:50000]
+            if log_entry:
+                import datetime as _dt_init
+                log_entry.start_time = _dt_init.datetime.now()
                 self.db.commit()
             
             if not request_payload:
@@ -78,6 +79,11 @@ class SyncService:
             if "{LAST_ALTER_ID}" in request_payload:
                 request_payload = request_payload.replace("{LAST_ALTER_ID}", str(last_alter_id))
                 logger.info(f"Replaced {{LAST_ALTER_ID}} with {last_alter_id}")
+
+            if "{END_ALTER_ID}" in request_payload:
+                end_alter_id_val = last_alter_id + 500
+                request_payload = request_payload.replace("{END_ALTER_ID}", str(end_alter_id_val))
+                logger.info(f"Replaced {{END_ALTER_ID}} with {end_alter_id_val}")
                 
             if "{COMPANY_NAME}" in request_payload and config.company_name:
                 request_payload = request_payload.replace("{COMPANY_NAME}", config.company_name)
@@ -105,7 +111,7 @@ class SyncService:
             response_stream = self.tally_service._send_request_stream(request_payload)
             
             # Parse and insert dynamically in chunks
-            batch_size = 5000
+            batch_size = 500
             # Key: entity_name → list of records for that entity
             entity_batches: dict = {}
             total_records = 0
@@ -114,6 +120,8 @@ class SyncService:
             total_duplicates = 0
             total_failed = 0
             total_skipped = 0
+            table_name_used = ""
+            columns_count_used = 0
             sample_inserted = []
             sample_updated = []
             sample_duplicates = []
@@ -168,6 +176,10 @@ class SyncService:
                     
                     sync_res = self.db_engine.sync_data(report_name, entity_name, batch, unique_key_field=unique_key, company_name=config.company_name)
                     if isinstance(sync_res, dict):
+                        if sync_res.get("table_name"):
+                            table_name_used = sync_res["table_name"]
+                        if sync_res.get("columns_count"):
+                            columns_count_used = sync_res["columns_count"]
                         total_inserted += sync_res.get("inserted", 0)
                         total_updated += sync_res.get("updated", 0)
                         total_duplicates += sync_res.get("duplicates", 0)
@@ -207,6 +219,10 @@ class SyncService:
                     preview_data = "\n".join(xml_parts)
                 sync_res = self.db_engine.sync_data(report_name, ename, batch, unique_key_field=unique_key, company_name=config.company_name)
                 if isinstance(sync_res, dict):
+                    if sync_res.get("table_name"):
+                        table_name_used = sync_res["table_name"]
+                    if sync_res.get("columns_count"):
+                        columns_count_used = sync_res["columns_count"]
                     total_inserted += sync_res.get("inserted", 0)
                     total_updated += sync_res.get("updated", 0)
                     total_duplicates += sync_res.get("duplicates", 0)
@@ -282,6 +298,8 @@ class SyncService:
                             "field_audit": xml_stats.get("field_audit", {}),
                         },
                         "db": {
+                            "table_name": table_name_used or "N/A",
+                            "columns_count": columns_count_used,
                             "inserted": total_inserted,
                             "updated": total_updated,
                             "duplicates": total_duplicates,
@@ -309,20 +327,68 @@ class SyncService:
                         f"Company: {config.company_name or 'N/A'} | Report: {report_name} | LAST_ALTER_ID: {prev_alter_id}"
                     )
                 log_entry.records_fetched = total_records
+                log_entry.start_alter_id = prev_alter_id
+                log_entry.end_alter_id = max_alter_id
+                log_entry.end_time = _dt.datetime.now()
                 log_entry.timestamp = func.now()
-                if preview_data:
-                    log_entry.response_payload = preview_data
                 self.db.commit()
             
             logger.info(f"Sync completed successfully. {total_records} records fetched and saved.")
             
         except Exception as e:
             logger.error(f"Sync failed: {e}")
-            # Log failure
+            # Log failure with full audit details
             log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
             if log_entry:
+                import json as _json
+                import datetime as _dt
+                sync_end_time = _dt.datetime.now().strftime("%Y-%m-%d %I:%M:%S %p")
+                xml_stats = getattr(self.tally_service, "last_xml_stats", {}) or {}
+                err_audit = {
+                    "audit_version": 2,
+                    "xml": {
+                        "total_xml_records": xml_stats.get("total_xml_records", total_records),
+                        "fetched": xml_stats.get("fetched", total_records),
+                        "valid_records": xml_stats.get("valid_records", total_records),
+                        "invalid_records": xml_stats.get("invalid_records", 0),
+                        "empty_named_fields": xml_stats.get("empty_named_fields", 0),
+                        "malformed_pairs_removed": xml_stats.get("malformed_pairs_removed", 0),
+                        "malformed_tokens_removed": xml_stats.get("malformed_tokens_removed", 0),
+                        "parent_record_name": xml_stats.get("parent_record_name", ""),
+                        "sample_records": xml_stats.get("sample_records", []),
+                        "sample_invalid_records": xml_stats.get("sample_invalid_records", []),
+                        "malformed_examples": xml_stats.get("malformed_examples", []),
+                        "field_audit": xml_stats.get("field_audit", {}),
+                    },
+                    "db": {
+                        "table_name": table_name_used or "N/A",
+                        "columns_count": columns_count_used,
+                        "inserted": total_inserted,
+                        "updated": total_updated,
+                        "duplicates": total_duplicates,
+                        "failed": total_failed + 1,
+                        "skipped_records": total_skipped,
+                        "sample_inserted": sample_inserted,
+                        "sample_updated": sample_updated,
+                        "sample_duplicates": sample_duplicates,
+                        "sample_failed": sample_failed,
+                    },
+                    "sync": {
+                        "company": config.company_name if 'config' in locals() and config else "N/A",
+                        "report": report_name if 'report_name' in locals() else "N/A",
+                        "start_time": sync_start_time if 'sync_start_time' in locals() else "",
+                        "completion_time": sync_end_time,
+                        "previous_alter_id": prev_alter_id if 'prev_alter_id' in locals() else 0,
+                        "current_alter_id": max_alter_id if 'max_alter_id' in locals() else 0,
+                        "status": "ERROR",
+                        "error": str(e),
+                    },
+                }
                 log_entry.status = "ERROR"
-                log_entry.message = str(e)
+                log_entry.start_alter_id = prev_alter_id if 'prev_alter_id' in locals() else 0
+                log_entry.end_alter_id = max_alter_id if 'max_alter_id' in locals() else 0
+                log_entry.end_time = _dt.datetime.now()
+                log_entry.message = _json.dumps(err_audit)
                 self.db.commit()
         finally:
             if local_db:
