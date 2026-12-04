@@ -116,7 +116,97 @@ class SyncService:
             unique_key = test_data_dict.get('unique_key_field') if test_data_dict else config.unique_key_field
             
             # Use streaming request
-            response_stream = self.tally_service._send_request_stream(request_payload)
+            # If fresh sync (last_alter_id == 0) and {END_ALTER_ID} is used, fetch exact Start Alter ID from Tally
+            orig_xml = (test_data_dict.get('request_xml') if test_data_dict and test_data_dict.get('request_xml') else config.request_xml) or ""
+            effective_start_alter_id = last_alter_id
+            if effective_start_alter_id == 0 and "{END_ALTER_ID}" in orig_xml and config.company_name:
+                try:
+                    log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
+                    if log_entry:
+                        log_entry.message = "Fetching Start Alter ID from Tally..."
+                        self.db.commit()
+                    import re as _re
+                    first_alter_xml = (
+                        "<ENVELOPE>\n"
+                        "  <HEADER>\n"
+                        "    <VERSION>1</VERSION>\n"
+                        "    <TALLYREQUEST>EXPORT</TALLYREQUEST>\n"
+                        "    <TYPE>DATA</TYPE>\n"
+                        "    <ID>getfirstalterid</ID>\n"
+                        "  </HEADER>\n"
+                        "  <BODY>\n"
+                        "    <DESC>\n"
+                        "      <STATICVARIABLES>\n"
+                        "        <SVEXPORTFORMAT>XML</SVEXPORTFORMAT>\n"
+                        f"        <SVCURRENTCOMPANY>{config.company_name}</SVCURRENTCOMPANY>\n"
+                        "      </STATICVARIABLES>\n"
+                        "    </DESC>\n"
+                        "  </BODY>\n"
+                        "</ENVELOPE>"
+                    )
+                    resp_text = self.tally_service._send_request(first_alter_xml)
+                    m = _re.search(r"<GETFIRSTALTERID>\s*(\d+)\s*</GETFIRSTALTERID>", resp_text or "", _re.IGNORECASE)
+                    if m:
+                        first_id = int(m.group(1))
+                        if first_id > 0:
+                            effective_start_alter_id = first_id - 1
+                            logger.info(f"Fetched GETFIRSTALTERID={first_id}; starting from {effective_start_alter_id}")
+                            log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
+                            if log_entry:
+                                log_entry.start_alter_id = first_id
+                                log_entry.message = f"Start Alter ID {first_id} found. Fetching report XML from Tally..."
+                                self.db.commit()
+                            request_payload = orig_xml.replace("{LAST_ALTER_ID}", str(effective_start_alter_id))
+                            if "{END_ALTER_ID}" in request_payload:
+                                request_payload = request_payload.replace("{END_ALTER_ID}", "999999999")
+                            if "{COMPANY_NAME}" in request_payload:
+                                request_payload = request_payload.replace("{COMPANY_NAME}", config.company_name)
+                            for fk, fv in filters.items():
+                                ph = f"{{{fk}}}"
+                                if ph in request_payload:
+                                    request_payload = request_payload.replace(ph, str(fv))
+                except Exception as fa_err:
+                    logger.warning(f"getfirstalterid lookup failed, falling back to 0: {fa_err}")
+
+            # Use chunked streaming request (500 Alter IDs per request) when {END_ALTER_ID} is present
+            has_end_alter = "{END_ALTER_ID}" in orig_xml
+            chunk_size = 500
+
+            def _iter_chunked_records():
+                # First-time sync (last_alter_id == 0): one-shot streaming fetch + 500-row DB batches.
+                # Subsequent cycles (last_alter_id > 0): 500-AlterID chunked fetch + 500-row DB batches.
+                if not has_end_alter or last_alter_id == 0:
+                    stream = self.tally_service._send_request_stream(request_payload)
+                    yield from self.tally_service.parse_xml_iteratively(stream)
+                    return
+
+                tpl = orig_xml
+                if "{COMPANY_NAME}" in tpl and config.company_name:
+                    tpl = tpl.replace("{COMPANY_NAME}", config.company_name)
+                for fk, fv in filters.items():
+                    ph = f"{{{fk}}}"
+                    if ph in tpl:
+                        tpl = tpl.replace(ph, str(fv))
+
+                chunk_start = effective_start_alter_id
+                empty_chunks = 0
+                while chunk_start < 10000000:
+                    chunk_end = chunk_start + chunk_size
+                    chunk_payload = tpl.replace("{LAST_ALTER_ID}", str(chunk_start)).replace("{END_ALTER_ID}", str(chunk_end))
+                    logger.info(f"Fetching Tally chunk: LAST_ALTER_ID={chunk_start}, END_ALTER_ID={chunk_end}")
+                    stream = self.tally_service._send_request_stream(chunk_payload)
+                    chunk_count = 0
+                    for rec, ent in self.tally_service.parse_xml_iteratively(stream):
+                        chunk_count += 1
+                        yield rec, ent
+                    if chunk_count > 0:
+                        empty_chunks = 0
+                    else:
+                        empty_chunks += 1
+                        if empty_chunks >= 5:
+                            logger.info(f"Stopping chunked fetch after {empty_chunks} consecutive empty chunks.")
+                            break
+                    chunk_start = chunk_end
             
             # Parse and insert dynamically in chunks
             batch_size = 500
@@ -129,6 +219,7 @@ class SyncService:
             total_failed = 0
             total_skipped = 0
             batch_num = 0
+            batch_prev_alter_id = last_alter_id
             table_name_used = ""
             columns_count_used = 0
             sample_inserted = []
@@ -142,7 +233,7 @@ class SyncService:
             preview_data = None
             first_entity = None
             
-            for item_data, entity_name in self.tally_service.parse_xml_iteratively(response_stream):
+            for item_data, entity_name in _iter_chunked_records():
                 if first_entity is None:
                     first_entity = entity_name
                 
@@ -155,6 +246,7 @@ class SyncService:
                 if batch_total % 1000 == 0:
                     log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
                     if log_entry:
+                        log_entry.message = f"Syncing... Batch #{batch_num} saved ({total_records:,} rows processed)"
                         log_entry.records_fetched = total_records + batch_total
                         self.db.commit()
                         
@@ -214,18 +306,26 @@ class SyncService:
 
                     log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
                     batch_num += 1
+                    if batch_num == 1 and batch_prev_alter_id == 0 and batch:
+                        first_rec = batch[0]
+                        for ak in ("VOUCHERALTERID", "ALTERID"):
+                            if ak in first_rec and str(first_rec[ak]).strip().isdigit():
+                                batch_prev_alter_id = int(str(first_rec[ak]).strip())
+                                break
                     batch_log = SyncLog(
                         connection_name=config.connection_name,
                         status="SUCCESS",
                         message=f"Batch #{batch_num}: {len(batch)} records saved (Total: {total_records:,})",
-                        records_fetched=len(batch),
-                        start_alter_id=prev_alter_id,
+                        records_fetched=total_records,
+                        start_alter_id=batch_prev_alter_id,
                         end_alter_id=max_alter_id,
                         start_time=log_entry.start_time if log_entry else _dt.datetime.now(),
                         end_time=_dt.datetime.now(),
                     )
+                    batch_prev_alter_id = max_alter_id
                     self.db.add(batch_log)
                     if log_entry:
+                        log_entry.message = f"Syncing... Batch #{batch_num} saved ({total_records:,} rows processed)"
                         log_entry.records_fetched = total_records
                         log_entry.start_alter_id = prev_alter_id
                         log_entry.end_alter_id = max_alter_id
@@ -387,6 +487,19 @@ class SyncService:
             
         except Exception as e:
             logger.error(f"Sync failed: {e}")
+            # Convert raw SQLAlchemy/pyodbc dumps into a clear, human-readable message
+            raw_err = str(e)
+            low_err = raw_err.lower()
+            if "insufficient memory available in the buffer pool" in low_err or "(802)" in low_err:
+                friendly_err = "SQL Server memory (Buffer Pool) is full. Please free server memory or increase max server memory, then retry."
+            elif "general network error" in low_err or "connectionread" in low_err or "10054" in low_err or "communication link failure" in low_err:
+                friendly_err = "SQL Server network connection lost during sync. Please check your network/server connection and retry."
+            elif "timed out" in low_err or "timeout" in low_err:
+                friendly_err = "Connection timed out while communicating with Tally Prime or the database."
+            elif "connection refused" in low_err or "failed to establish a new connection" in low_err:
+                friendly_err = "Could not connect to Tally Prime. Please ensure Tally Prime is open and the company is loaded."
+            else:
+                friendly_err = raw_err.split("\n[SQL:")[0].strip()
             # Log failure with full audit details
             log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
             if log_entry:
@@ -431,7 +544,7 @@ class SyncService:
                         "previous_alter_id": prev_alter_id if 'prev_alter_id' in locals() else 0,
                         "current_alter_id": max_alter_id if 'max_alter_id' in locals() else 0,
                         "status": "ERROR",
-                        "error": str(e),
+                        "error": friendly_err,
                     },
                 }
                 log_entry.status = "ERROR"

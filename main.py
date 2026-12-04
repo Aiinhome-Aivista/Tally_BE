@@ -211,6 +211,30 @@ def sync_existing_connections_to_local_sqlite(local_db: Session):
 async def lifespan(app: FastAPI):
     # Startup: Start the background scheduler
     logger.info("Starting up FastAPI application...")
+    # Clean up any stale IN_PROGRESS syncs left behind by an abrupt close/restart
+    try:
+        LocalSession = sessionmaker(autocommit=False, autoflush=False, bind=sqlite_engine)
+        with LocalSession() as local_db:
+            configs = local_db.query(SyncConfig).all()
+            for cfg in configs:
+                try:
+                    eng = get_engine_for_config(cfg, local_db)
+                    SessionTarget = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+                    with SessionTarget() as tdb:
+                        stale = tdb.query(SyncLog).filter(
+                            SyncLog.connection_name == cfg.connection_name,
+                            SyncLog.status == "IN_PROGRESS",
+                        ).all()
+                        for row in stale:
+                            row.status = "ERROR"
+                            row.message = "Sync interrupted: Application restarted."
+                            row.end_time = datetime.now()
+                        if stale:
+                            tdb.commit()
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.warning(f"Startup stale sync cleanup skipped: {e}")
     start_scheduler()
     
     # Initialize default config if not exists
@@ -414,19 +438,8 @@ def get_live_sync_status(local_db: Session = Depends(get_local_db)):
                 if target_log:
                     records_val = target_log.records_fetched or 0
                     alter_val = (latest_any.end_alter_id if latest_any and latest_any.end_alter_id else None) or target_log.end_alter_id or cfg.last_alter_id or 0
-                    if target_log.status == "IN_PROGRESS":
-                        from sqlalchemy import func
-                        batch_sum = (
-                            tdb.query(func.coalesce(func.sum(SyncLog.records_fetched), 0))
-                            .filter(
-                                SyncLog.connection_name == cname,
-                                SyncLog.id > target_log.id,
-                                SyncLog.message.like("Batch #%"),
-                            )
-                            .scalar()
-                        )
-                        if batch_sum:
-                            records_val = int(batch_sum)
+                    if target_log.status == "IN_PROGRESS" and latest_any and latest_any.id > target_log.id:
+                        records_val = latest_any.records_fetched or records_val
                     statuses[cname] = {
                         "status": target_log.status,
                         "records_fetched": records_val,
@@ -436,6 +449,33 @@ def get_live_sync_status(local_db: Session = Depends(get_local_db)):
         except Exception as e:
             logger.debug(f"live-status check skipped for {cname}: {e}")
     return {"statuses": statuses}
+
+
+@app.post("/api/sync/stop")
+def stop_running_sync(payload: dict, local_db: Session = Depends(get_local_db)):
+    """Mark any IN_PROGRESS sync for the given connection_name as ERROR so the user can retry immediately."""
+    cname = (payload or {}).get("connection_name")
+    if not cname:
+        raise HTTPException(status_code=400, detail="connection_name is required")
+    cfg = local_db.query(SyncConfig).filter(SyncConfig.connection_name == cname).first()
+    if not cfg:
+        raise HTTPException(status_code=404, detail=f"Connection '{cname}' not found")
+    engine = get_engine_for_config(cfg, local_db)
+    SessionTarget = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    updated = 0
+    with SessionTarget() as tdb:
+        rows = tdb.query(SyncLog).filter(
+            SyncLog.connection_name == cname,
+            SyncLog.status == "IN_PROGRESS",
+        ).all()
+        for row in rows:
+            row.status = "ERROR"
+            row.message = "Sync stopped by user."
+            row.end_time = datetime.now()
+            updated += 1
+        if updated:
+            tdb.commit()
+    return {"status": "stopped", "updated": updated}
 
 
 @app.post("/api/config")
@@ -773,7 +813,36 @@ def test_sync(test_data: Optional[TestConfigSchema] = None, local_db: Session = 
         else:
             # Just test Tally connectivity using active company XML
             tally_service.test_connection()
-            return {"status": "SUCCESS", "message": "Connection to Tally successful."}
+            first_alter_id = None
+            comp_name = (test_data.company_name if test_data and test_data.company_name else None)
+            if comp_name:
+                try:
+                    import re as _re
+                    fa_xml = (
+                        "<ENVELOPE>\n"
+                        "  <HEADER>\n"
+                        "    <VERSION>1</VERSION>\n"
+                        "    <TALLYREQUEST>EXPORT</TALLYREQUEST>\n"
+                        "    <TYPE>DATA</TYPE>\n"
+                        "    <ID>getfirstalterid</ID>\n"
+                        "  </HEADER>\n"
+                        "  <BODY>\n"
+                        "    <DESC>\n"
+                        "      <STATICVARIABLES>\n"
+                        "        <SVEXPORTFORMAT>XML</SVEXPORTFORMAT>\n"
+                        f"        <SVCURRENTCOMPANY>{comp_name}</SVCURRENTCOMPANY>\n"
+                        "      </STATICVARIABLES>\n"
+                        "    </DESC>\n"
+                        "  </BODY>\n"
+                        "</ENVELOPE>"
+                    )
+                    fa_resp = tally_service._send_request(fa_xml)
+                    m = _re.search(r"<GETFIRSTALTERID>\s*(\d+)\s*</GETFIRSTALTERID>", fa_resp or "", _re.IGNORECASE)
+                    if m:
+                        first_alter_id = int(m.group(1))
+                except Exception:
+                    pass
+            return {"status": "SUCCESS", "message": "Connection to Tally successful.", "first_alter_id": first_alter_id}
     except Exception as e:
         if mysql_db:
             log_entry = SyncLog(

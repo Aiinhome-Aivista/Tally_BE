@@ -269,11 +269,14 @@ class DynamicDbEngine:
             for item in data:
                 item['COMPANY_NAME'] = company_name
 
-        # Determine all unique columns across the dataset
-        all_columns_set = set()
+        # Determine all unique columns across the dataset preserving original report order
+        all_columns = []
+        seen_columns = set()
         for item in data:
-            all_columns_set.update(item.keys())
-        all_columns = list(all_columns_set)
+            for k in item.keys():
+                if k not in seen_columns:
+                    seen_columns.add(k)
+                    all_columns.append(k)
         
         # Ensure COMPANY_NAME column is tracked
         if 'COMPANY_NAME' not in all_columns:
