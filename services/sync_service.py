@@ -29,6 +29,23 @@ class SyncService:
             log_id = log_entry.id
             
         local_db = None
+        # Keep failure logging safe even when setup fails before sync counters
+        # and batch metadata are initialized.
+        total_records = 0
+        total_inserted = 0
+        total_updated = 0
+        total_duplicates = 0
+        total_failed = 0
+        total_skipped = 0
+        table_name_used = ""
+        columns_count_used = 0
+        sample_inserted = []
+        sample_updated = []
+        sample_duplicates = []
+        sample_failed = []
+        sync_start_time = ""
+        prev_alter_id = 0
+        max_alter_id = 0
         try:
             logger.info(f"Starting Tally synchronization for log_id: {log_id}...")
             
@@ -166,15 +183,36 @@ class SyncService:
                                 if ph in request_payload:
                                     request_payload = request_payload.replace(ph, str(fv))
                 except Exception as fa_err:
-                    logger.warning(f"getfirstalterid lookup failed, falling back to 0: {fa_err}")
+                    raise Exception(f"Could not determine the first Alter ID from Tally; stopping to avoid starting from the wrong ID. Details: {fa_err}")
 
-            # Use chunked streaming request (500 Alter IDs per request) when {END_ALTER_ID} is present
+            if "{END_ALTER_ID}" in orig_xml and last_alter_id == 0 and effective_start_alter_id == 0:
+                raise Exception("Tally did not return a valid GETFIRSTALTERID; stopping instead of starting the initial sync from Alter ID 1.")
+
+            # The first sync streams the complete report in one request. Only
+            # incremental syncs need a Tally-side high-water mark for paging.
+            tally_last_alter_id = None
+            if "{END_ALTER_ID}" in orig_xml and last_alter_id > 0:
+                if not config.company_name:
+                    raise Exception("Company name is required to fetch the Tally Alter ID range.")
+                import re as _re
+                last_alter_xml = (
+                    "<ENVELOPE>"
+                    "<HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST><TYPE>DATA</TYPE><ID>getlastalterid</ID></HEADER>"
+                    "<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>XML</SVEXPORTFORMAT>"
+                    f"<SVCURRENTCOMPANY>{config.company_name}</SVCURRENTCOMPANY>"
+                    "</STATICVARIABLES></DESC></BODY></ENVELOPE>"
+                )
+                last_resp = self.tally_service._send_request(last_alter_xml)
+                last_match = _re.search(r"<GETLASTALTERID>\s*(\d+)\s*</GETLASTALTERID>", last_resp or "", _re.IGNORECASE)
+                if not last_match:
+                    raise Exception("Tally did not return GETLASTALTERID; cannot safely finish Alter ID range sync without risking skipped records.")
+                tally_last_alter_id = int(last_match.group(1))
+
+            # Fetch non-overlapping Alter ID ranges of 500 integer values.
             has_end_alter = "{END_ALTER_ID}" in orig_xml
             chunk_size = 500
 
             def _iter_chunked_records():
-                # First-time sync (last_alter_id == 0): one-shot streaming fetch + 500-row DB batches.
-                # Subsequent cycles (last_alter_id > 0): 500-AlterID chunked fetch + 500-row DB batches.
                 if not has_end_alter or last_alter_id == 0:
                     stream = self.tally_service._send_request_stream(request_payload)
                     yield from self.tally_service.parse_xml_iteratively(stream)
@@ -189,24 +227,67 @@ class SyncService:
                         tpl = tpl.replace(ph, str(fv))
 
                 chunk_start = effective_start_alter_id
-                empty_chunks = 0
-                while chunk_start < 10000000:
-                    chunk_end = chunk_start + chunk_size
+                target_end = max(tally_last_alter_id or 0, last_alter_id)
+                range_num = 0
+                aggregate_stats = None
+                while chunk_start < target_end:
+                    chunk_end = min(chunk_start + chunk_size, target_end)
+                    range_record_count = 0
                     chunk_payload = tpl.replace("{LAST_ALTER_ID}", str(chunk_start)).replace("{END_ALTER_ID}", str(chunk_end))
-                    logger.info(f"Fetching Tally chunk: LAST_ALTER_ID={chunk_start}, END_ALTER_ID={chunk_end}")
+                    range_num += 1
+                    logger.info(f"Fetching Alter ID range #{range_num}: {chunk_start + 1}-{chunk_end}")
                     stream = self.tally_service._send_request_stream(chunk_payload)
-                    chunk_count = 0
                     for rec, ent in self.tally_service.parse_xml_iteratively(stream):
-                        chunk_count += 1
+                        range_record_count += 1
                         yield rec, ent
-                    if chunk_count > 0:
-                        empty_chunks = 0
-                    else:
-                        empty_chunks += 1
-                        if empty_chunks >= 5:
-                            logger.info(f"Stopping chunked fetch after {empty_chunks} consecutive empty chunks.")
-                            break
+                    chunk_stats = getattr(self.tally_service, "last_xml_stats", {}) or {}
+                    if aggregate_stats is None:
+                        aggregate_stats = {
+                            key: 0 for key in (
+                                "total_xml_records", "fetched", "valid_records", "invalid_records",
+                                "empty_named_fields", "malformed_pairs_removed", "malformed_tokens_removed",
+                            )
+                        }
+                        aggregate_stats.update({
+                            "parent_record_name": "", "sample_records": [], "sample_invalid_records": [],
+                            "malformed_examples": [], "field_audit": {},
+                        })
+                    for key in (
+                        "total_xml_records", "fetched", "valid_records", "invalid_records",
+                        "empty_named_fields", "malformed_pairs_removed", "malformed_tokens_removed",
+                    ):
+                        aggregate_stats[key] += int(chunk_stats.get(key, 0) or 0)
+                    if chunk_stats.get("parent_record_name"):
+                        aggregate_stats["parent_record_name"] = chunk_stats["parent_record_name"]
+                    for sample_key in ("sample_records", "sample_invalid_records", "malformed_examples"):
+                        room = 10 - len(aggregate_stats[sample_key])
+                        if room > 0:
+                            aggregate_stats[sample_key].extend((chunk_stats.get(sample_key) or [])[:room])
+                    for field_name, field_values in (chunk_stats.get("field_audit") or {}).items():
+                        combined = aggregate_stats["field_audit"].setdefault(field_name, {
+                            "empty": 0, "filled": 0, "total": 0, "empty_example": "",
+                            "filled_example": "", "sample_value": "", "record_id": "",
+                        })
+                        for count_key in ("empty", "filled", "total"):
+                            combined[count_key] += int(field_values.get(count_key, 0) or 0)
+                        for example_key in ("empty_example", "filled_example", "sample_value", "record_id"):
+                            if not combined[example_key] and field_values.get(example_key):
+                                combined[example_key] = field_values[example_key]
+                    range_log = SyncLog(
+                        connection_name=config.connection_name,
+                        status="SUCCESS",
+                        message=f"Alter ID range #{range_num}: {chunk_start + 1}-{chunk_end} ({range_record_count} records fetched)",
+                        records_fetched=range_record_count,
+                        start_alter_id=chunk_start + 1,
+                        end_alter_id=chunk_end,
+                        start_time=_dt.datetime.now(),
+                        end_time=_dt.datetime.now(),
+                    )
+                    self.db.add(range_log)
+                    self.db.commit()
                     chunk_start = chunk_end
+                if aggregate_stats is not None:
+                    self.tally_service.last_xml_stats = aggregate_stats
             
             # Parse and insert dynamically in chunks
             batch_size = 500
@@ -317,12 +398,12 @@ class SyncService:
                         status="SUCCESS",
                         message=f"Batch #{batch_num}: {len(batch)} records saved (Total: {total_records:,})",
                         records_fetched=total_records,
-                        start_alter_id=batch_prev_alter_id,
-                        end_alter_id=max_alter_id,
+                        # This is a database row batch, not an Alter ID range.
+                        start_alter_id=None,
+                        end_alter_id=None,
                         start_time=log_entry.start_time if log_entry else _dt.datetime.now(),
                         end_time=_dt.datetime.now(),
                     )
-                    batch_prev_alter_id = max_alter_id
                     self.db.add(batch_log)
                     if log_entry:
                         log_entry.message = f"Syncing... Batch #{batch_num} saved ({total_records:,} rows processed)"

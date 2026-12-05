@@ -925,6 +925,8 @@ def sync_progress(log_id: int, local_db: Session = Depends(get_local_db)):
             SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=eng)
             with SessionLocal() as s:
                 log_entry = s.query(SyncLog).filter(SyncLog.id == log_id).first()
+                if not log_entry:
+                    log_entry = s.query(SyncLog).filter(SyncLog.connection_name == target_cfg.connection_name).order_by(SyncLog.id.desc()).first()
                 if log_entry:
                     return {
                         "log_id": log_entry.id,
