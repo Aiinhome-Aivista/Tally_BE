@@ -259,7 +259,7 @@ class DynamicDbEngine:
 
         return None
 
-    def sync_data(self, report_name: str, entity_name: str, data: List[Dict], unique_key_field: str = None, company_name: str = None):
+    def sync_data(self, report_name: str, entity_name: str, data: List[Dict], unique_key_field: str = None, company_name: str = None, already_cleared_keys: set = None):
         if not data:
             logger.warning("No data provided to sync.")
             return
@@ -423,7 +423,7 @@ class DynamicDbEngine:
                 
                 for row in clean_data:
                     unique_val = row.get(safe_unique_key)
-                    if unique_val and unique_val in existing_vals:
+                    if unique_val and unique_val in existing_vals and (already_cleared_keys is None or unique_val not in already_cleared_keys):
                         to_update.append((unique_val, row))
                     else:
                         to_insert.append(row)
@@ -450,6 +450,9 @@ class DynamicDbEngine:
                     for i in range(0, len(to_insert), CHUNK_SIZE):
                         chunk = to_insert[i:i + CHUNK_SIZE]
                         conn.execute(dynamic_table.insert(), chunk)
+
+                if already_cleared_keys is not None and batch_unique_vals:
+                    already_cleared_keys.update(batch_unique_vals)
 
                 updated_count = len(to_update)
                 inserted_count = max(0, len(to_insert) - updated_count)

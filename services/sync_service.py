@@ -101,9 +101,34 @@ class SyncService:
                 last_alter_id = db_max_alter_id
                 logger.info(f"Using actual max alter ID {last_alter_id} from database table for company {config.company_name}.")
                 
+            effective_start_alter_id = last_alter_id
+            orig_xml = (test_data_dict.get('request_xml') if test_data_dict and test_data_dict.get('request_xml') else config.request_xml) or ""
+            if last_alter_id == 0 and "{LAST_ALTER_ID}" in orig_xml and config.company_name:
+                try:
+                    import re as _re
+                    entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
+                    if entry and entry.status == "IN_PROGRESS":
+                        entry.message = "Fetching first Alter ID from Tally..."
+                        self.db.commit()
+                    first_alter_xml = (
+                        "<ENVELOPE>"
+                        "<HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST><TYPE>DATA</TYPE><ID>getfirstalterid</ID></HEADER>"
+                        "<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>XML</SVEXPORTFORMAT>"
+                        f"<SVCURRENTCOMPANY>{config.company_name}</SVCURRENTCOMPANY>"
+                        "</STATICVARIABLES></DESC></BODY></ENVELOPE>"
+                    )
+                    first_resp = self.tally_service._send_request(first_alter_xml)
+                    first_match = _re.search(r"<GETFIRSTALTERID>\s*(\d+)\s*</GETFIRSTALTERID>", first_resp or "", _re.IGNORECASE)
+                    if first_match:
+                        first_id = int(first_match.group(1))
+                        effective_start_alter_id = max(0, first_id - 1)
+                        logger.info(f"Fetched GETFIRSTALTERID={first_id}; starting from {effective_start_alter_id}")
+                except Exception as first_err:
+                    logger.warning(f"Failed to fetch GETFIRSTALTERID, falling back to 0: {first_err}")
+
             if "{LAST_ALTER_ID}" in request_payload:
-                request_payload = request_payload.replace("{LAST_ALTER_ID}", str(last_alter_id))
-                logger.info(f"Replaced {{LAST_ALTER_ID}} with {last_alter_id}")
+                request_payload = request_payload.replace("{LAST_ALTER_ID}", str(effective_start_alter_id))
+                logger.info(f"Replaced {{LAST_ALTER_ID}} with {effective_start_alter_id}")
 
             if "{END_ALTER_ID}" in request_payload:
                 end_alter_id_val = 999999999
@@ -133,61 +158,6 @@ class SyncService:
             unique_key = test_data_dict.get('unique_key_field') if test_data_dict else config.unique_key_field
             
             # Use streaming request
-            # If fresh sync (last_alter_id == 0) and {END_ALTER_ID} is used, fetch exact Start Alter ID from Tally
-            orig_xml = (test_data_dict.get('request_xml') if test_data_dict and test_data_dict.get('request_xml') else config.request_xml) or ""
-            effective_start_alter_id = last_alter_id
-            if effective_start_alter_id == 0 and "{END_ALTER_ID}" in orig_xml and config.company_name:
-                try:
-                    log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
-                    if log_entry:
-                        log_entry.message = "Fetching Start Alter ID from Tally..."
-                        self.db.commit()
-                    import re as _re
-                    first_alter_xml = (
-                        "<ENVELOPE>\n"
-                        "  <HEADER>\n"
-                        "    <VERSION>1</VERSION>\n"
-                        "    <TALLYREQUEST>EXPORT</TALLYREQUEST>\n"
-                        "    <TYPE>DATA</TYPE>\n"
-                        "    <ID>getfirstalterid</ID>\n"
-                        "  </HEADER>\n"
-                        "  <BODY>\n"
-                        "    <DESC>\n"
-                        "      <STATICVARIABLES>\n"
-                        "        <SVEXPORTFORMAT>XML</SVEXPORTFORMAT>\n"
-                        f"        <SVCURRENTCOMPANY>{config.company_name}</SVCURRENTCOMPANY>\n"
-                        "      </STATICVARIABLES>\n"
-                        "    </DESC>\n"
-                        "  </BODY>\n"
-                        "</ENVELOPE>"
-                    )
-                    resp_text = self.tally_service._send_request(first_alter_xml)
-                    m = _re.search(r"<GETFIRSTALTERID>\s*(\d+)\s*</GETFIRSTALTERID>", resp_text or "", _re.IGNORECASE)
-                    if m:
-                        first_id = int(m.group(1))
-                        if first_id > 0:
-                            effective_start_alter_id = first_id - 1
-                            logger.info(f"Fetched GETFIRSTALTERID={first_id}; starting from {effective_start_alter_id}")
-                            log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
-                            if log_entry:
-                                log_entry.start_alter_id = first_id
-                                log_entry.message = f"Start Alter ID {first_id} found. Fetching report XML from Tally..."
-                                self.db.commit()
-                            request_payload = orig_xml.replace("{LAST_ALTER_ID}", str(effective_start_alter_id))
-                            if "{END_ALTER_ID}" in request_payload:
-                                request_payload = request_payload.replace("{END_ALTER_ID}", "999999999")
-                            if "{COMPANY_NAME}" in request_payload:
-                                request_payload = request_payload.replace("{COMPANY_NAME}", config.company_name)
-                            for fk, fv in filters.items():
-                                ph = f"{{{fk}}}"
-                                if ph in request_payload:
-                                    request_payload = request_payload.replace(ph, str(fv))
-                except Exception as fa_err:
-                    raise Exception(f"Could not determine the first Alter ID from Tally; stopping to avoid starting from the wrong ID. Details: {fa_err}")
-
-            if "{END_ALTER_ID}" in orig_xml and last_alter_id == 0 and effective_start_alter_id == 0:
-                raise Exception("Tally did not return a valid GETFIRSTALTERID; stopping instead of starting the initial sync from Alter ID 1.")
-
             # The first sync streams the complete report in one request. Only
             # incremental syncs need a Tally-side high-water mark for paging.
             tally_last_alter_id = None
@@ -212,8 +182,20 @@ class SyncService:
             has_end_alter = "{END_ALTER_ID}" in orig_xml
             chunk_size = 500
 
+            def _set_live_message(msg: str):
+                try:
+                    entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
+                    if entry and entry.status == "IN_PROGRESS":
+                        entry.message = msg
+                        self.db.commit()
+                except Exception:
+                    pass
+
+            report_label = config.report_name or config.connection_name or "data"
+
             def _iter_chunked_records():
                 if not has_end_alter or last_alter_id == 0:
+                    _set_live_message(f"Fetching {report_label} from Tally (from Alter ID {effective_start_alter_id})...")
                     stream = self.tally_service._send_request_stream(request_payload)
                     yield from self.tally_service.parse_xml_iteratively(stream)
                     return
@@ -236,6 +218,7 @@ class SyncService:
                     chunk_payload = tpl.replace("{LAST_ALTER_ID}", str(chunk_start)).replace("{END_ALTER_ID}", str(chunk_end))
                     range_num += 1
                     logger.info(f"Fetching Alter ID range #{range_num}: {chunk_start + 1}-{chunk_end}")
+                    _set_live_message(f"Fetching {report_label} from Tally (Alter ID {chunk_start + 1}-{chunk_end})...")
                     stream = self.tally_service._send_request_stream(chunk_payload)
                     for rec, ent in self.tally_service.parse_xml_iteratively(stream):
                         range_record_count += 1
@@ -293,6 +276,7 @@ class SyncService:
             batch_size = 500
             # Key: entity_name → list of records for that entity
             entity_batches: dict = {}
+            deleted_keys_by_entity: dict = {}
             total_records = 0
             total_inserted = 0
             total_updated = 0
@@ -356,7 +340,7 @@ class SyncService:
                         xml_parts.append("</PREVIEW>")
                         preview_data = "\n".join(xml_parts)
                     
-                    sync_res = self.db_engine.sync_data(report_name, entity_name, batch, unique_key_field=unique_key, company_name=config.company_name)
+                    sync_res = self.db_engine.sync_data(report_name, entity_name, batch, unique_key_field=unique_key, company_name=config.company_name, already_cleared_keys=deleted_keys_by_entity.setdefault(entity_name, set()))
                     if isinstance(sync_res, dict):
                         if sync_res.get("table_name"):
                             table_name_used = sync_res["table_name"]
@@ -398,12 +382,12 @@ class SyncService:
                         status="SUCCESS",
                         message=f"Batch #{batch_num}: {len(batch)} records saved (Total: {total_records:,})",
                         records_fetched=total_records,
-                        # This is a database row batch, not an Alter ID range.
-                        start_alter_id=None,
-                        end_alter_id=None,
+                        start_alter_id=batch_prev_alter_id,
+                        end_alter_id=max_alter_id,
                         start_time=log_entry.start_time if log_entry else _dt.datetime.now(),
                         end_time=_dt.datetime.now(),
                     )
+                    batch_prev_alter_id = max_alter_id
                     self.db.add(batch_log)
                     if log_entry:
                         log_entry.message = f"Syncing... Batch #{batch_num} saved ({total_records:,} rows processed)"
@@ -429,7 +413,7 @@ class SyncService:
                         xml_parts.append("  </RECORD>")
                     xml_parts.append("</PREVIEW>")
                     preview_data = "\n".join(xml_parts)
-                sync_res = self.db_engine.sync_data(report_name, ename, batch, unique_key_field=unique_key, company_name=config.company_name)
+                sync_res = self.db_engine.sync_data(report_name, ename, batch, unique_key_field=unique_key, company_name=config.company_name, already_cleared_keys=deleted_keys_by_entity.setdefault(ename, set()))
                 if isinstance(sync_res, dict):
                     if sync_res.get("table_name"):
                         table_name_used = sync_res["table_name"]
