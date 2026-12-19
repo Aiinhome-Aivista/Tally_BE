@@ -1,6 +1,7 @@
 import logging
 import os
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from database.config import LocalSessionLocal
@@ -13,8 +14,8 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-# Initialize scheduler
-scheduler = BackgroundScheduler()
+# Initialize scheduler with 1 worker so scheduled jobs run sequentially in a queue
+scheduler = BackgroundScheduler(executors={'default': ThreadPoolExecutor(1)})
 
 def sync_connection_job(connection_name: str):
     """Job that runs periodically for a specific connection."""
@@ -54,6 +55,13 @@ def sync_connection_job(connection_name: str):
         if not timing or timing in ["inactive", "off", "0", "none"]:
             print(f"[SCHEDULER] [INFO] '{connection_name}' is inactive. Skipping.", flush=True)
             logger.info(f"Scheduler for '{connection_name}' is inactive. Skipping.")
+            return
+
+        from models import SyncLog
+        running_sync = db.query(SyncLog).filter(SyncLog.status == "IN_PROGRESS").first()
+        if running_sync:
+            print(f"[SCHEDULER] [SKIP] Skipping '{connection_name}': '{running_sync.connection_name}' is already IN_PROGRESS.", flush=True)
+            logger.info(f"Skipping scheduled sync for '{connection_name}': '{running_sync.connection_name}' is already IN_PROGRESS.")
             return
 
         host = config.tally_host
@@ -129,6 +137,14 @@ def update_scheduler_job():
             if ' ' in timing:
                 trigger = CronTrigger.from_crontab(timing)
                 logger.info(f"Scheduling connection '{config.connection_name}' with cron: {timing}")
+            elif timing.startswith('daily:'):
+                try:
+                    _, hh, mm = timing.split(':')
+                    trigger = CronTrigger(hour=int(hh), minute=int(mm))
+                    logger.info(f"Scheduling connection '{config.connection_name}' daily at {hh}:{mm}.")
+                except Exception:
+                    trigger = CronTrigger(hour=0, minute=0)
+                    logger.warning(f"Invalid daily time format '{timing}' for '{config.connection_name}', defaulting to midnight.")
             elif timing == 'daily':
                 trigger = CronTrigger(hour=0, minute=0)
                 logger.info(f"Scheduling connection '{config.connection_name}' daily at midnight.")

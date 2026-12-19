@@ -54,9 +54,15 @@ _mysql_db_url = None
 
 def _safe_create_engine(db_url, db_type=None, **kwargs):
     """Wrapper around create_engine that adds use_setinputsizes=False for SQL Server
-    to fix HY104 errors with legacy ODBC drivers."""
+    to fix HY104 errors with legacy ODBC drivers, and sets fast connect timeouts."""
+    connect_args = dict(kwargs.pop("connect_args", {}) or {})
     if db_type and db_type.lower() == "sqlserver" or "mssql" in str(db_url):
         kwargs.setdefault("use_setinputsizes", False)
+        connect_args.setdefault("timeout", 10)
+    elif "mysql" in str(db_url) or (db_type and db_type.lower() == "mysql"):
+        connect_args.setdefault("connect_timeout", 10)
+    if connect_args:
+        kwargs["connect_args"] = connect_args
     return create_engine(db_url, **kwargs)
 
 def build_engine_url(db_type, host, port, username, password, database):

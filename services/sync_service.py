@@ -157,27 +157,6 @@ class SyncService:
                     
             unique_key = test_data_dict.get('unique_key_field') if test_data_dict else config.unique_key_field
             
-            # Use streaming request
-            # The first sync streams the complete report in one request. Only
-            # incremental syncs need a Tally-side high-water mark for paging.
-            tally_last_alter_id = None
-            if "{END_ALTER_ID}" in orig_xml and last_alter_id > 0:
-                if not config.company_name:
-                    raise Exception("Company name is required to fetch the Tally Alter ID range.")
-                import re as _re
-                last_alter_xml = (
-                    "<ENVELOPE>"
-                    "<HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST><TYPE>DATA</TYPE><ID>getlastalterid</ID></HEADER>"
-                    "<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>XML</SVEXPORTFORMAT>"
-                    f"<SVCURRENTCOMPANY>{config.company_name}</SVCURRENTCOMPANY>"
-                    "</STATICVARIABLES></DESC></BODY></ENVELOPE>"
-                )
-                last_resp = self.tally_service._send_request(last_alter_xml)
-                last_match = _re.search(r"<GETLASTALTERID>\s*(\d+)\s*</GETLASTALTERID>", last_resp or "", _re.IGNORECASE)
-                if not last_match:
-                    raise Exception("Tally did not return GETLASTALTERID; cannot safely finish Alter ID range sync without risking skipped records.")
-                tally_last_alter_id = int(last_match.group(1))
-
             # Fetch non-overlapping Alter ID ranges of 500 integer values.
             has_end_alter = "{END_ALTER_ID}" in orig_xml
             chunk_size = 500
@@ -209,11 +188,10 @@ class SyncService:
                         tpl = tpl.replace(ph, str(fv))
 
                 chunk_start = effective_start_alter_id
-                target_end = max(tally_last_alter_id or 0, last_alter_id)
                 range_num = 0
                 aggregate_stats = None
-                while chunk_start < target_end:
-                    chunk_end = min(chunk_start + chunk_size, target_end)
+                while True:
+                    chunk_end = chunk_start + chunk_size
                     range_record_count = 0
                     chunk_payload = tpl.replace("{LAST_ALTER_ID}", str(chunk_start)).replace("{END_ALTER_ID}", str(chunk_end))
                     range_num += 1
@@ -223,6 +201,9 @@ class SyncService:
                     for rec, ent in self.tally_service.parse_xml_iteratively(stream):
                         range_record_count += 1
                         yield rec, ent
+                    if range_record_count == 0:
+                        logger.info(f"Alter ID range #{range_num} ({chunk_start + 1}-{chunk_end}) returned 0 records; stopping batch sync.")
+                        break
                     chunk_stats = getattr(self.tally_service, "last_xml_stats", {}) or {}
                     if aggregate_stats is None:
                         aggregate_stats = {

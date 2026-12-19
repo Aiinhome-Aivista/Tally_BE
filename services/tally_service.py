@@ -16,7 +16,7 @@ class TallyService:
         try:
             # Increased timeout to 600 seconds because Tally reports like VCHLED can take a long time to generate
             # Explicitly disable proxies to prevent HTTP_PROXY environment variables from hijacking the request
-            response = requests.post(self.url, data=xml_payload, headers=headers, timeout=600, proxies={"http": None, "https": None})
+            response = requests.post(self.url, data=xml_payload, headers=headers, timeout=(10, 300), proxies={"http": None, "https": None})
             response.raise_for_status()
             return response.text
         except requests.exceptions.RequestException as e:
@@ -29,7 +29,7 @@ class TallyService:
         """Sends a request to Tally and returns a streaming response to prevent memory issues."""
         headers = {'Content-Type': 'text/xml'}
         try:
-            response = requests.post(self.url, data=xml_payload, headers=headers, timeout=600, proxies={"http": None, "https": None}, stream=True)
+            response = requests.post(self.url, data=xml_payload, headers=headers, timeout=(10, 300), proxies={"http": None, "https": None}, stream=True)
             response.raise_for_status()
             return response
         except requests.exceptions.RequestException as e:
