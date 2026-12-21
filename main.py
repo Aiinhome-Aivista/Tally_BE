@@ -26,7 +26,7 @@ from database.config import Base, LocalBase, get_local_db, sqlite_engine
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 import urllib.parse
-from models import SyncConfig, SyncLog, MysqlConfig
+from models import SyncConfig, SyncLog, MysqlConfig, RemoteSyncConfig
 from scheduler import start_scheduler, stop_scheduler, sync_job, update_scheduler_job
 from services.sync_service import SyncService
 
@@ -52,14 +52,79 @@ LocalBase.metadata.create_all(bind=sqlite_engine)
 _mysql_engine = None
 _mysql_db_url = None
 
+def _safe_create_engine(db_url, db_type=None, **kwargs):
+    """Wrapper around create_engine that adds use_setinputsizes=False for SQL Server
+    to fix HY104 errors with legacy ODBC drivers, and sets fast connect timeouts."""
+    connect_args = dict(kwargs.pop("connect_args", {}) or {})
+    if db_type and db_type.lower() == "sqlserver" or "mssql" in str(db_url):
+        kwargs.setdefault("use_setinputsizes", False)
+        connect_args.setdefault("timeout", 10)
+    elif "mysql" in str(db_url) or (db_type and db_type.lower() == "mysql"):
+        connect_args.setdefault("connect_timeout", 10)
+    if connect_args:
+        kwargs["connect_args"] = connect_args
+    return create_engine(db_url, **kwargs)
+
+def build_engine_url(db_type, host, port, username, password, database):
+    db_type = (db_type or "mysql").lower()
+    if db_type == "sqlserver":
+        server_str = str(host or "localhost")
+        if port and str(port).strip() not in ["1433", "0", ""] and "," not in server_str and "\\" not in server_str:
+            server_str = f"{server_str},{port}"
+
+        is_windows_auth = (not username or username.strip() == "") and (not password)
+        
+        modern_drivers = [
+            "ODBC Driver 18 for SQL Server",
+            "ODBC Driver 17 for SQL Server",
+            "ODBC Driver 13 for SQL Server",
+            "ODBC Driver 11 for SQL Server",
+            "SQL Server Native Client 11.0",
+            "SQL Server",  # Legacy fallback — works with use_setinputsizes=False
+        ]
+        driver = None
+        try:
+            import pyodbc
+            available_drivers = pyodbc.drivers()
+            for md in modern_drivers:
+                if md in available_drivers:
+                    driver = md
+                    break
+        except Exception:
+            driver = None
+
+        if driver:
+            if is_windows_auth:
+                conn_str = f"DRIVER={{{driver}}};SERVER={server_str};DATABASE={database};Trusted_Connection=yes;TrustServerCertificate=yes;Encrypt=no;"
+            else:
+                conn_str = f"DRIVER={{{driver}}};SERVER={server_str};DATABASE={database};UID={username};PWD={password or ''};TrustServerCertificate=yes;Encrypt=no;"
+            return f"mssql+pyodbc:///?odbc_connect={urllib.parse.quote_plus(conn_str)}"
+        else:
+            # Fallback to pure built-in pymssql (requires zero external ODBC drivers)
+            encoded_password = urllib.parse.quote_plus(password or "")
+            user_part = f"{username}:{encoded_password}@" if username else ""
+            port_part = f":{port}" if port and "\\" not in server_str else ""
+            return f"mssql+pymssql://{user_part}{server_str}{port_part}/{database}?charset=utf8"
+    else:
+        encoded_password = urllib.parse.quote_plus(password or "")
+        port_part = f":{port}" if port else ":3306"
+        return f"mysql+pymysql://{username}:{encoded_password}@{host}{port_part}/{database}"
+
 def get_mysql_engine(local_db: Session):
     global _mysql_engine, _mysql_db_url
     mysql_config = local_db.query(MysqlConfig).first()
     if not mysql_config:
-        raise Exception("MySQL Configuration not found.")
+        raise Exception("Database Configuration not found.")
     
-    encoded_password = urllib.parse.quote_plus(mysql_config.password or "")
-    db_url = f"mysql+pymysql://{mysql_config.username}:{encoded_password}@{mysql_config.host}:{mysql_config.port}/{mysql_config.database_name}"
+    db_type = (getattr(mysql_config, 'db_type', None) or "mysql").lower()
+    db_url = build_engine_url(
+        db_type,
+        mysql_config.host,
+        mysql_config.port,
+        mysql_config.username,
+        mysql_config.password,
+        mysql_config.database_name
+    )
     
     # Return cached engine if the URL hasn't changed
     if _mysql_engine is not None and _mysql_db_url == db_url:
@@ -69,7 +134,7 @@ def get_mysql_engine(local_db: Session):
     if _mysql_engine is not None:
         _mysql_engine.dispose()
         
-    _mysql_engine = create_engine(db_url, pool_pre_ping=True, pool_size=10, max_overflow=20)
+    _mysql_engine = _safe_create_engine(db_url, db_type=db_type, pool_pre_ping=True, pool_size=10, max_overflow=20)
     _mysql_db_url = db_url
     
     # Automatically create missing tables (like sync_config, sync_logs)
@@ -89,10 +154,93 @@ def get_db(local_db: Session = Depends(get_local_db)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+def ensure_database_exists(db_type, host, port, username, password, database_name):
+    """Ensures target database exists on MySQL or SQL Server before connecting."""
+    if not database_name:
+        return
+    db_type = (db_type or "mysql").lower()
+    from sqlalchemy import create_engine as sa_create_engine, text
+    try:
+        if db_type == "sqlserver":
+            master_url = build_engine_url(db_type, host, port, username, password, "master")
+            master_engine = _safe_create_engine(master_url, db_type=db_type, isolation_level="AUTOCOMMIT")
+            with master_engine.connect() as conn:
+                conn.execute(text(f"IF NOT EXISTS (SELECT name FROM sys.databases WHERE name = N'{database_name}') CREATE DATABASE [{database_name}]"))
+            master_engine.dispose()
+        else:
+            encoded_password = urllib.parse.quote_plus(password or "")
+            port_part = f":{port}" if port else ":3306"
+            root_url = f"mysql+pymysql://{username}:{encoded_password}@{host}{port_part}/"
+            root_engine = sa_create_engine(root_url)
+            with root_engine.connect() as conn:
+                conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{database_name}`"))
+            root_engine.dispose()
+    except Exception as e:
+        logger.debug(f"ensure_database_exists notice: {e}")
+
+def get_engine_for_config(config, local_db: Session = None):
+    """Returns engine for a specific SyncConfig based on its stored database credentials, or falls back to global."""
+    from sqlalchemy import create_engine as sa_create_engine
+    if config and config.db_host and config.database_name:
+        ensure_database_exists(
+            config.db_type,
+            config.db_host,
+            config.db_port,
+            config.db_username,
+            config.db_password,
+            config.database_name
+        )
+        db_url = build_engine_url(
+            config.db_type,
+            config.db_host,
+            config.db_port,
+            config.db_username,
+            config.db_password,
+            config.database_name
+        )
+        return _safe_create_engine(db_url, db_type=config.db_type, pool_pre_ping=True)
+    
+    if local_db:
+        return get_mysql_engine(local_db)
+    
+    db = next(get_local_db())
+    try:
+        return get_mysql_engine(db)
+    finally:
+        db.close()
+
+def sync_existing_connections_to_local_sqlite(local_db: Session):
+    """No-op: All connections are strictly user-managed."""
+    pass
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: Start the background scheduler
     logger.info("Starting up FastAPI application...")
+    # Clean up any stale IN_PROGRESS syncs left behind by an abrupt close/restart
+    try:
+        LocalSession = sessionmaker(autocommit=False, autoflush=False, bind=sqlite_engine)
+        with LocalSession() as local_db:
+            configs = local_db.query(SyncConfig).all()
+            for cfg in configs:
+                try:
+                    eng = get_engine_for_config(cfg, local_db)
+                    SessionTarget = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+                    with SessionTarget() as tdb:
+                        stale = tdb.query(SyncLog).filter(
+                            SyncLog.connection_name == cfg.connection_name,
+                            SyncLog.status == "IN_PROGRESS",
+                        ).all()
+                        for row in stale:
+                            row.status = "ERROR"
+                            row.message = "Sync interrupted: Application restarted."
+                            row.end_time = datetime.now()
+                        if stale:
+                            tdb.commit()
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.warning(f"Startup stale sync cleanup skipped: {e}")
     start_scheduler()
     
     # Initialize default config if not exists
@@ -116,6 +264,7 @@ app.add_middleware(
 
 # Pydantic schemas
 class ConfigSchema(BaseModel):
+    id: Optional[int] = None
     connection_name: str
     tally_host: str
     tally_port: int
@@ -127,6 +276,11 @@ class ConfigSchema(BaseModel):
     unique_key_field: Optional[str] = None
     dynamic_filters: Optional[dict] = None
     database_name: Optional[str] = None
+    db_type: Optional[str] = "mysql"
+    db_host: Optional[str] = None
+    db_port: Optional[int] = None
+    db_username: Optional[str] = None
+    db_password: Optional[str] = None
     total_rows: Optional[int] = 0
 
 class TestConfigSchema(BaseModel):
@@ -143,9 +297,10 @@ class TestConfigSchema(BaseModel):
     database_name: Optional[str] = None
 
 class MysqlConfigSchema(BaseModel):
+    db_type: Optional[str] = "mysql"
     host: str
-    port: int
-    username: str
+    port: Optional[int] = None
+    username: Optional[str] = ""
     password: Optional[str] = ""
     database_name: str
 
@@ -171,81 +326,176 @@ def get_tables(db: Session = Depends(get_db)):
 
 @app.get("/api/config", response_model=List[ConfigSchema])
 def get_config(local_db: Session = Depends(get_local_db)):
-    # MysqlConfig is always in SQLite
-    mysql_config = local_db.query(MysqlConfig).first()
-    if not mysql_config:
-        return []  # MySQL not configured yet — return empty list gracefully
+    # Auto-recover/mirror existing connections from MySQL and SQL Server into local SQLite
+    sync_existing_connections_to_local_sqlite(local_db)
+    
+    configs = local_db.query(SyncConfig).order_by(SyncConfig.id.desc()).all()
+    result = []
+    for config in configs:
+        db_name = config.database_name or ""
+        total_rows = 0
+        rep_name = (config.report_name or "").strip()
+        table_name = ''.join(c for c in rep_name.lower() if c.isalnum() or c == '_')
+        if table_name:
+            try:
+                target_engine = get_engine_for_config(config, local_db)
+                from sqlalchemy import inspect
+                inspector = inspect(target_engine)
+                all_tables = inspector.get_table_names()
+                all_tables_lower = {t.lower(): t for t in all_tables}
+                
+                matched_table = None
+                if "tally_table_metadata" in all_tables_lower:
+                    meta_tbl = all_tables_lower["tally_table_metadata"]
+                    with target_engine.connect() as conn:
+                        try:
+                            meta_rows = conn.execute(
+                                text(f"SELECT table_name FROM {meta_tbl} WHERE UPPER(report_name) = UPPER(:rep) ORDER BY id DESC"),
+                                {"rep": rep_name}
+                            ).fetchall()
+                            for mr in meta_rows:
+                                if mr[0] and mr[0].lower() in all_tables_lower:
+                                    matched_table = all_tables_lower[mr[0].lower()]
+                                    break
+                        except Exception:
+                            pass
+                
+                if not matched_table:
+                    if table_name in all_tables_lower:
+                        matched_table = all_tables_lower[table_name]
+                    else:
+                        for t_low, t_orig in all_tables_lower.items():
+                            if t_low.startswith(table_name) and not t_low.endswith("_hash"):
+                                matched_table = t_orig
+                                break
 
-    # SyncConfig is in MySQL
-    try:
-        engine = get_mysql_engine(local_db)
-        SessionMySQL = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-        mysql_db = SessionMySQL()
-        try:
-            from sqlalchemy import inspect
-            inspector = inspect(engine)
-            existing_tables = set(inspector.get_table_names())
-
-            configs = mysql_db.query(SyncConfig).all()
-            result = []
-            for config in configs:
-                db_name = mysql_config.database_name if mysql_config else ""
-                if not db_name and config.company_name:
-                    import re
-                    # Same logic as frontend generateDbName
-                    db_name = re.sub(r'[^a-z0-9]', '_', config.company_name.lower())
-                    db_name = re.sub(r'_+', '_', db_name).strip('_')
-
-                # Calculate total rows in the target table
-                table_name = ''.join(c for c in (config.report_name or "").lower() if c.isalnum() or c == '_')
-                total_rows = 0
-                if table_name and table_name in existing_tables:
-                    try:
-                        row_count = mysql_db.execute(text(f"SELECT COUNT(*) FROM `{table_name}`")).scalar()
+                if matched_table:
+                    is_mssql = target_engine.dialect.name == "mssql"
+                    quoted_tbl = f"[{matched_table}]" if is_mssql else f"`{matched_table}`"
+                    with target_engine.connect() as conn:
+                        row_count = None
+                        if config.company_name:
+                            try:
+                                count_q = text(f"SELECT COUNT(*) FROM {quoted_tbl} WHERE COMPANY_NAME = :comp")
+                                row_count = conn.execute(count_q, {"comp": config.company_name}).scalar()
+                            except Exception:
+                                pass
+                        if row_count is None:
+                            count_q = text(f"SELECT COUNT(*) FROM {quoted_tbl}")
+                            row_count = conn.execute(count_q).scalar()
                         total_rows = int(row_count) if row_count is not None else 0
-                    except Exception:
-                        total_rows = 0
+            except Exception as e:
+                logger.debug(f"Error calculating rows for {config.report_name}: {e}")
+                total_rows = 0
 
-                # Fallback to max / latest positive records_fetched from logs if table count is 0
-                if total_rows == 0:
-                    last_valid_log = mysql_db.query(SyncLog).filter(
-                        SyncLog.connection_name == config.connection_name,
-                        SyncLog.records_fetched > 0
-                    ).order_by(SyncLog.timestamp.desc()).first()
-                    if last_valid_log:
-                        total_rows = last_valid_log.records_fetched or 0
+        result.append({
+            "id": config.id,
+            "connection_name": config.connection_name,
+            "tally_host": config.tally_host,
+            "tally_port": config.tally_port,
+            "company_name": config.company_name or "",
+            "report_name": config.report_name or "",
+            "scheduler_timing": config.scheduler_timing or "",
+            "file_format": config.file_format or "XML",
+            "request_xml": config.request_xml or "",
+            "unique_key_field": config.unique_key_field or "",
+            "dynamic_filters": json.loads(config.dynamic_filters) if config.dynamic_filters else {},
+            "database_name": db_name,
+            "db_type": config.db_type or "mysql",
+            "db_host": config.db_host,
+            "db_port": config.db_port,
+            "db_username": config.db_username,
+            "db_password": config.db_password,
+            "last_alter_id": config.last_alter_id or 0,
+            "total_rows": total_rows
+        })
+    return result
 
-                result.append({
-                    "connection_name": config.connection_name,
-                    "tally_host": config.tally_host,
-                    "tally_port": config.tally_port,
-                    "company_name": config.company_name or "",
-                    "report_name": config.report_name or "",
-                    "scheduler_timing": config.scheduler_timing or "",
-                    "file_format": config.file_format or "XML",
-                    "request_xml": config.request_xml or "",
-                    "unique_key_field": config.unique_key_field or "",
-                    "dynamic_filters": json.loads(config.dynamic_filters) if config.dynamic_filters else {},
-                    "database_name": db_name,
-                    "total_rows": total_rows
-                })
-            return result
-        finally:
-            mysql_db.close()
-    except Exception as e:
-        logger.error(f"Failed to fetch config from MySQL: {e}")
-        return []
+
+@app.get("/api/sync/live-status")
+def get_live_sync_status(local_db: Session = Depends(get_local_db)):
+    """Lightweight non-blocking endpoint for AJAX polling: returns latest sync status & row count from SyncLog without heavy table COUNT(*) queries."""
+    configs = local_db.query(SyncConfig).order_by(SyncConfig.id.desc()).all()
+    statuses = {}
+    for cfg in configs:
+        cname = cfg.connection_name
+        if not cname:
+            continue
+        try:
+            engine = get_engine_for_config(cfg, local_db)
+            SessionTarget = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+            with SessionTarget() as tdb:
+                latest_summary = (
+                    tdb.query(SyncLog)
+                    .filter(
+                        SyncLog.connection_name == cname,
+                        ~SyncLog.message.like("Batch #%"),
+                    )
+                    .order_by(SyncLog.id.desc())
+                    .first()
+                )
+                latest_any = (
+                    tdb.query(SyncLog)
+                    .filter(SyncLog.connection_name == cname)
+                    .order_by(SyncLog.id.desc())
+                    .first()
+                )
+                target_log = latest_summary or latest_any
+                if target_log:
+                    records_val = target_log.records_fetched or 0
+                    alter_val = (latest_any.end_alter_id if latest_any and latest_any.end_alter_id else None) or target_log.end_alter_id or cfg.last_alter_id or 0
+                    if target_log.status == "IN_PROGRESS" and latest_any and latest_any.id > target_log.id:
+                        records_val = latest_any.records_fetched or records_val
+                    statuses[cname] = {
+                        "status": target_log.status,
+                        "records_fetched": records_val,
+                        "last_alter_id": alter_val,
+                        "timestamp": target_log.timestamp.isoformat() if target_log.timestamp else None,
+                    }
+        except Exception as e:
+            logger.debug(f"live-status check skipped for {cname}: {e}")
+    return {"statuses": statuses}
+
+
+@app.post("/api/sync/stop")
+def stop_running_sync(payload: dict, local_db: Session = Depends(get_local_db)):
+    """Mark any IN_PROGRESS sync for the given connection_name as ERROR so the user can retry immediately."""
+    cname = (payload or {}).get("connection_name")
+    if not cname:
+        raise HTTPException(status_code=400, detail="connection_name is required")
+    cfg = local_db.query(SyncConfig).filter(SyncConfig.connection_name == cname).first()
+    if not cfg:
+        raise HTTPException(status_code=404, detail=f"Connection '{cname}' not found")
+    engine = get_engine_for_config(cfg, local_db)
+    SessionTarget = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    updated = 0
+    with SessionTarget() as tdb:
+        rows = tdb.query(SyncLog).filter(
+            SyncLog.connection_name == cname,
+            SyncLog.status == "IN_PROGRESS",
+        ).all()
+        for row in rows:
+            row.status = "ERROR"
+            row.message = "Sync stopped by user."
+            row.end_time = datetime.now()
+            updated += 1
+        if updated:
+            tdb.commit()
+    return {"status": "stopped", "updated": updated}
 
 
 @app.post("/api/config")
-def update_config(config_data: ConfigSchema, db: Session = Depends(get_db)):
-    # Check if a connection with this name already exists
-    existing_config = db.query(SyncConfig).filter(SyncConfig.connection_name == config_data.connection_name).first()
+def update_config(config_data: ConfigSchema, local_db: Session = Depends(get_local_db)):
+    if not config_data.connection_name or not config_data.connection_name.strip():
+        raise HTTPException(status_code=400, detail="Connection Name is required and cannot be empty.")
+
+    # Check if a connection with this name already exists in local SQLite
+    existing_config = local_db.query(SyncConfig).filter(SyncConfig.connection_name == config_data.connection_name.strip()).first()
     if existing_config:
-        raise HTTPException(status_code=400, detail=f"Connection name '{config_data.connection_name}' already exists.")
+        raise HTTPException(status_code=400, detail=f"Connection name '{config_data.connection_name.strip()}' already exists. Please choose a unique name.")
         
     config = SyncConfig()
-    config.connection_name = config_data.connection_name
+    config.connection_name = config_data.connection_name.strip()
     config.tally_host = config_data.tally_host
     config.tally_port = config_data.tally_port
     config.company_name = config_data.company_name
@@ -255,16 +505,53 @@ def update_config(config_data: ConfigSchema, db: Session = Depends(get_db)):
     config.file_format = config_data.file_format
     config.request_xml = config_data.request_xml
     config.unique_key_field = config_data.unique_key_field
+    if config_data.database_name:
+        config.database_name = config_data.database_name
+    if config_data.db_type:
+        config.db_type = config_data.db_type
+    if config_data.db_host:
+        config.db_host = config_data.db_host
+    if config_data.db_port:
+        config.db_port = config_data.db_port
+    if config_data.db_username is not None:
+        config.db_username = config_data.db_username
+    if config_data.db_password is not None:
+        config.db_password = config_data.db_password
     if config_data.dynamic_filters:
         config.dynamic_filters = json.dumps(config_data.dynamic_filters)
-    db.add(config)
-    db.commit()
+    local_db.add(config)
+    local_db.commit()
+
+    # Mirror to remote target database's sync_config table
+    try:
+        target_engine = get_engine_for_config(config, local_db)
+        Base.metadata.create_all(bind=target_engine)
+        TargetSession = sessionmaker(autocommit=False, autoflush=False, bind=target_engine)
+        with TargetSession() as target_session:
+            remote_cfg = target_session.query(RemoteSyncConfig).filter(RemoteSyncConfig.connection_name == config_data.connection_name.strip()).first()
+            if not remote_cfg:
+                remote_cfg = RemoteSyncConfig(
+                    connection_name=config_data.connection_name.strip(),
+                    tally_host=config_data.tally_host,
+                    tally_port=config_data.tally_port,
+                    company_name=config_data.company_name,
+                    report_name=config_data.report_name,
+                    request_xml=config_data.request_xml,
+                    scheduler_timing=config_data.scheduler_timing,
+                    file_format=config_data.file_format,
+                    database_name=config_data.database_name
+                )
+                target_session.add(remote_cfg)
+            target_session.commit()
+    except Exception as e:
+        logger.warning(f"Could not mirror config to target database: {e}")
+
     update_scheduler_job()
     return {"message": "Configuration saved successfully"}
 
 @app.put("/api/config/{connection_name}")
-def modify_config(connection_name: str, config_data: ConfigSchema, db: Session = Depends(get_db)):
-    config = db.query(SyncConfig).filter(SyncConfig.connection_name == connection_name).first()
+def modify_config(connection_name: str, config_data: ConfigSchema, local_db: Session = Depends(get_local_db)):
+    config = local_db.query(SyncConfig).filter(SyncConfig.connection_name == connection_name).first()
     if not config:
         raise HTTPException(status_code=404, detail="Connection not found")
         
@@ -277,6 +564,18 @@ def modify_config(connection_name: str, config_data: ConfigSchema, db: Session =
         config.last_alter_id = 0
         
     config.report_name = config_data.report_name
+    if config_data.database_name:
+        config.database_name = config_data.database_name
+    if config_data.db_type:
+        config.db_type = config_data.db_type
+    if config_data.db_host:
+        config.db_host = config_data.db_host
+    if config_data.db_port:
+        config.db_port = config_data.db_port
+    if config_data.db_username is not None:
+        config.db_username = config_data.db_username
+    if config_data.db_password is not None:
+        config.db_password = config_data.db_password
     import json
     config.scheduler_timing = config_data.scheduler_timing
     config.file_format = config_data.file_format
@@ -284,7 +583,27 @@ def modify_config(connection_name: str, config_data: ConfigSchema, db: Session =
     config.unique_key_field = config_data.unique_key_field
     if config_data.dynamic_filters is not None:
         config.dynamic_filters = json.dumps(config_data.dynamic_filters)
-    db.commit()
+    local_db.commit()
+
+    # Mirror to remote target database's sync_config table
+    try:
+        target_engine = get_engine_for_config(config, local_db)
+        TargetSession = sessionmaker(autocommit=False, autoflush=False, bind=target_engine)
+        with TargetSession() as target_session:
+            remote_cfg = target_session.query(RemoteSyncConfig).filter(RemoteSyncConfig.connection_name == connection_name).first()
+            if remote_cfg:
+                remote_cfg.tally_host = config_data.tally_host
+                remote_cfg.tally_port = config_data.tally_port
+                remote_cfg.company_name = config_data.company_name
+                remote_cfg.report_name = config_data.report_name
+                remote_cfg.request_xml = config_data.request_xml
+                remote_cfg.scheduler_timing = config_data.scheduler_timing
+                remote_cfg.file_format = config_data.file_format
+                remote_cfg.database_name = config_data.database_name
+                target_session.commit()
+    except Exception as e:
+        logger.warning(f"Could not mirror update to target database: {e}")
+
     update_scheduler_job()
     return {"message": "Configuration updated successfully"}
 
@@ -292,32 +611,136 @@ class ToggleSchedulerSchema(BaseModel):
     scheduler_timing: Optional[str] = "5"
 
 @app.post("/api/config/{connection_name}/toggle-scheduler")
-def toggle_scheduler(connection_name: str, payload: ToggleSchedulerSchema, db: Session = Depends(get_db)):
-    config = db.query(SyncConfig).filter(SyncConfig.connection_name == connection_name).first()
+def toggle_scheduler(connection_name: str, payload: ToggleSchedulerSchema, local_db: Session = Depends(get_local_db)):
+    config = local_db.query(SyncConfig).filter(SyncConfig.connection_name == connection_name).first()
     if not config:
         raise HTTPException(status_code=404, detail="Connection not found")
     config.scheduler_timing = payload.scheduler_timing
-    db.commit()
+    local_db.commit()
     update_scheduler_job()
     return {"message": "Scheduler updated successfully", "scheduler_timing": config.scheduler_timing}
 
-@app.delete("/api/config/{connection_name}")
-def delete_config(connection_name: str, db: Session = Depends(get_db)):
-    config = db.query(SyncConfig).filter(SyncConfig.connection_name == connection_name).first()
+@app.delete("/api/config")
+@app.delete("/api/config/{identifier}")
+def delete_config(identifier: Optional[str] = None, local_db: Session = Depends(get_local_db)):
+    config = None
+    if identifier:
+        # 1. Try finding by ID if numeric
+        if identifier.isdigit():
+            config = local_db.query(SyncConfig).filter(SyncConfig.id == int(identifier)).first()
+        
+        # 2. Try finding by connection_name
+        if not config:
+            config = local_db.query(SyncConfig).filter(SyncConfig.connection_name == identifier).first()
+
+        # 3. Fallback for blank/empty identifier keyword
+        if not config and identifier in ("blank", "empty", "null", "none"):
+            config = local_db.query(SyncConfig).filter((SyncConfig.connection_name == "") | (SyncConfig.connection_name.is_(None))).first()
+    else:
+        # If no identifier was passed in path (DELETE /api/config), delete the first blank connector
+        config = local_db.query(SyncConfig).filter((SyncConfig.connection_name == "") | (SyncConfig.connection_name.is_(None))).first()
+        
     if config:
-        db.delete(config)
-        db.commit()
+        conn_name = config.connection_name or f"ID #{config.id}"
+        # Mirror delete from remote target database and clean up data table, metadata, and logs
+        try:
+            target_engine = get_engine_for_config(config, local_db)
+            
+            # 1. Delete from remote sync_config
+            try:
+                TargetSession = sessionmaker(autocommit=False, autoflush=False, bind=target_engine)
+                with TargetSession() as target_session:
+                    remote_cfg = target_session.query(RemoteSyncConfig).filter(RemoteSyncConfig.connection_name == config.connection_name).first()
+                    if remote_cfg:
+                        target_session.delete(remote_cfg)
+                        target_session.commit()
+            except Exception as e:
+                logger.warning(f"Could not mirror delete to target database: {e}")
+
+            # 2. Delete logs for this connection
+            try:
+                with target_engine.connect() as conn:
+                    conn.execute(text("DELETE FROM sync_logs WHERE connection_name = :cname"), {"cname": config.connection_name})
+                    conn.commit()
+            except Exception:
+                pass
+
+            # 3. Clean up the report's generated data table and metadata from target DB
+            rep_name = (config.report_name or "").strip()
+            table_name = ''.join(c for c in rep_name.lower() if c.isalnum() or c == '_')
+            if table_name:
+                from sqlalchemy import inspect
+                inspector = inspect(target_engine)
+                all_tables = inspector.get_table_names()
+                all_tables_lower = {t.lower(): t for t in all_tables}
+                
+                matched_table = None
+                if "tally_table_metadata" in all_tables_lower:
+                    meta_tbl = all_tables_lower["tally_table_metadata"]
+                    with target_engine.connect() as conn:
+                        try:
+                            meta_row = conn.execute(
+                                text(f"SELECT table_name FROM {meta_tbl} WHERE UPPER(report_name) = UPPER(:rep)"),
+                                {"rep": rep_name}
+                            ).fetchone()
+                            if meta_row and meta_row[0] in all_tables:
+                                matched_table = meta_row[0]
+                            # Clean up metadata row
+                            conn.execute(
+                                text(f"DELETE FROM {meta_tbl} WHERE UPPER(report_name) = UPPER(:rep)"),
+                                {"rep": rep_name}
+                            )
+                            conn.commit()
+                        except Exception:
+                            pass
+                
+                if not matched_table:
+                    if table_name in all_tables_lower:
+                        matched_table = all_tables_lower[table_name]
+                    else:
+                        for t_low, t_orig in all_tables_lower.items():
+                            if t_low.startswith(table_name) and not t_low.endswith("_hash"):
+                                matched_table = t_orig
+                                break
+                
+                if matched_table:
+                    with target_engine.connect() as conn:
+                        is_mssql = target_engine.dialect.name == "mssql"
+                        quoted_tbl = f"[{matched_table}]" if is_mssql else f"`{matched_table}`"
+                        conn.execute(text(f"DROP TABLE IF EXISTS {quoted_tbl}"))
+                        conn.commit()
+                        logger.info(f"Dropped table {matched_table} upon connection deletion.")
+        except Exception as e:
+            logger.warning(f"Could not complete remote clean up for deleted connection: {e}")
+
+        local_db.delete(config)
+        local_db.commit()
         update_scheduler_job()
-        return {"message": "Connector deleted successfully"}
+        return {"message": f"Connector '{conn_name}' deleted successfully"}
+        
     return {"message": "No connector found"}
 
 @app.get("/api/logs")
-def get_logs(skip: int = 0, limit: int = 10, connection_name: Optional[str] = None, db: Session = Depends(get_db)):
+def get_logs(skip: int = 0, limit: int = 10, connection_name: Optional[str] = None, db: Session = Depends(get_db), local_db: Session = Depends(get_local_db)):
+    if connection_name:
+        config = local_db.query(SyncConfig).filter(SyncConfig.connection_name == connection_name).first()
+        if config:
+            try:
+                target_engine = get_engine_for_config(config, local_db)
+                TargetSession = sessionmaker(autocommit=False, autoflush=False, bind=target_engine)
+                with TargetSession() as target_db:
+                    query = target_db.query(SyncLog).filter(SyncLog.connection_name == connection_name)
+                    total = query.with_entities(func.count(SyncLog.id)).scalar() or 0
+                    logs = query.order_by(SyncLog.timestamp.desc()).offset(skip).limit(limit).all()
+                    return {"total": total, "logs": logs}
+            except Exception as e:
+                logger.debug(f"Could not get logs via connection engine for '{connection_name}': {e}")
+
     query = db.query(SyncLog)
     if connection_name:
         query = query.filter(SyncLog.connection_name == connection_name)
     
-    total = query.with_entities(func.count(SyncLog.id)).scalar()
+    total = query.with_entities(func.count(SyncLog.id)).scalar() or 0
     logs = query.order_by(SyncLog.timestamp.desc()).offset(skip).limit(limit).all()
     return {"total": total, "logs": logs}
 
@@ -330,7 +753,8 @@ def test_sync(test_data: Optional[TestConfigSchema] = None, local_db: Session = 
         host = test_data.tally_host
         port = test_data.tally_port
     else:
-        raise HTTPException(status_code=400, detail="Tally host and port are required")
+        host = "127.0.0.1"
+        port = 9000
 
     # Try to get MySQL engine (optional — only needed if saving data)
     mysql_db = None
@@ -354,10 +778,15 @@ def test_sync(test_data: Optional[TestConfigSchema] = None, local_db: Session = 
             if records_count > 0 and entity_name and mysql_db:
                 # Save to MySQL only if configured
                 service = SyncService(mysql_db, host, port)
-                config = mysql_db.query(SyncConfig).first()
+                config = (
+                    local_db.query(SyncConfig).filter(SyncConfig.connection_name == test_data.connection_name).first()
+                    if test_data and test_data.connection_name
+                    else local_db.query(SyncConfig).first()
+                )
                 report_name = config.report_name if config and config.report_name else "Manual_Test_Report"
                 unique_key = test_data.unique_key_field if test_data and test_data.unique_key_field else (config.unique_key_field if config else None)
-                service.db_engine.sync_data(report_name, entity_name, parsed_data, unique_key_field=unique_key)
+                comp_name = test_data.company_name if test_data and test_data.company_name else (config.company_name if config else None)
+                service.db_engine.sync_data(report_name, entity_name, parsed_data, unique_key_field=unique_key, company_name=comp_name)
                 msg = f"Connection successful. {records_count} records saved to database table."
             elif records_count > 0:
                 msg = f"Connection successful. {records_count} records found. (Configure MySQL to save data)"
@@ -381,27 +810,52 @@ def test_sync(test_data: Optional[TestConfigSchema] = None, local_db: Session = 
                     connection_name=conn_name,
                     status="SUCCESS",
                     message=msg,
-                    records_fetched=records_count,
-                    request_payload=test_data.request_xml[:50000] if test_data and test_data.request_xml else None,
-                    response_payload=response_text[:50000] if response_text else None
+                    records_fetched=records_count
                 )
                 mysql_db.add(log_entry)
                 mysql_db.commit()
 
             return {"status": "SUCCESS", "message": msg, "response_xml": response_text}
         else:
-            # Just test Tally connectivity
-            tally_service.get_ledgers()
-            return {"status": "SUCCESS", "message": "Connection to Tally successful."}
+            # Just test Tally connectivity using active company XML
+            tally_service.test_connection()
+            first_alter_id = None
+            comp_name = (test_data.company_name if test_data and test_data.company_name else None)
+            if comp_name:
+                try:
+                    import re as _re
+                    fa_xml = (
+                        "<ENVELOPE>\n"
+                        "  <HEADER>\n"
+                        "    <VERSION>1</VERSION>\n"
+                        "    <TALLYREQUEST>EXPORT</TALLYREQUEST>\n"
+                        "    <TYPE>DATA</TYPE>\n"
+                        "    <ID>getfirstalterid</ID>\n"
+                        "  </HEADER>\n"
+                        "  <BODY>\n"
+                        "    <DESC>\n"
+                        "      <STATICVARIABLES>\n"
+                        "        <SVEXPORTFORMAT>XML</SVEXPORTFORMAT>\n"
+                        f"        <SVCURRENTCOMPANY>{comp_name}</SVCURRENTCOMPANY>\n"
+                        "      </STATICVARIABLES>\n"
+                        "    </DESC>\n"
+                        "  </BODY>\n"
+                        "</ENVELOPE>"
+                    )
+                    fa_resp = tally_service._send_request(fa_xml)
+                    m = _re.search(r"<GETFIRSTALTERID>\s*(\d+)\s*</GETFIRSTALTERID>", fa_resp or "", _re.IGNORECASE)
+                    if m:
+                        first_alter_id = int(m.group(1))
+                except Exception:
+                    pass
+            return {"status": "SUCCESS", "message": "Connection to Tally successful.", "first_alter_id": first_alter_id}
     except Exception as e:
         if mysql_db:
             log_entry = SyncLog(
                 connection_name=test_data.connection_name if test_data else None,
                 status="ERROR",
                 message=str(e),
-                records_fetched=0,
-                request_payload=(test_data.request_xml[:50000] if test_data and test_data.request_xml else None),
-                response_payload=None
+                records_fetched=0
             )
             mysql_db.add(log_entry)
             mysql_db.commit()
@@ -412,43 +866,55 @@ def test_sync(test_data: Optional[TestConfigSchema] = None, local_db: Session = 
 
 
 @app.post("/api/sync/start")
-def start_sync(background_tasks: BackgroundTasks, test_data: Optional[TestConfigSchema] = None, db: Session = Depends(get_db)):
+def start_sync(background_tasks: BackgroundTasks, test_data: Optional[TestConfigSchema] = None, local_db: Session = Depends(get_local_db)):
     """Starts a sync in the background and returns a log_id."""
     if test_data and test_data.tally_host and test_data.tally_port:
         host = test_data.tally_host
         port = test_data.tally_port
         connection_name = test_data.connection_name
     else:
-        config = db.query(SyncConfig).first()
+        config = local_db.query(SyncConfig).first()
         if not config:
             raise HTTPException(status_code=400, detail="Configuration not set")
         host = config.tally_host
         port = config.tally_port
         connection_name = config.connection_name
 
-    # Create the initial log entry
-    log_entry = SyncLog(
-        connection_name=connection_name,
-        status="IN_PROGRESS",
-        message="Sync started in background.",
-        records_fetched=0
-    )
-    db.add(log_entry)
-    db.commit()
-    db.refresh(log_entry)
-    log_id = log_entry.id
+    target_config = local_db.query(SyncConfig).filter(SyncConfig.connection_name == connection_name).first()
+    target_engine = get_engine_for_config(target_config, local_db)
+    Base.metadata.create_all(bind=target_engine)
+    TargetSession = sessionmaker(autocommit=False, autoflush=False, bind=target_engine)
+    target_db = TargetSession()
+    try:
+        # Create the initial log entry in the target database
+        log_entry = SyncLog(
+            connection_name=connection_name,
+            status="IN_PROGRESS",
+            message="Sync started in background.",
+            records_fetched=0
+        )
+        target_db.add(log_entry)
+        target_db.commit()
+        target_db.refresh(log_entry)
+        log_id = log_entry.id
+    finally:
+        target_db.close()
 
     # Fire background task
     def background_sync_task(log_id, host, port, connection_name, test_data_dict):
-        # We need a new DB session for the background task
-        engine = get_mysql_engine(next(get_local_db()))
-        SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-        bg_db = SessionLocal()
+        loc_db = next(get_local_db())
         try:
-            service = SyncService(bg_db, host, port)
-            service.run_sync(connection_name=connection_name, log_id=log_id, test_data_dict=test_data_dict)
+            cfg = loc_db.query(SyncConfig).filter(SyncConfig.connection_name == connection_name).first()
+            eng = get_engine_for_config(cfg, loc_db)
+            SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+            bg_db = SessionLocal()
+            try:
+                service = SyncService(bg_db, host, port)
+                service.run_sync(connection_name=connection_name, log_id=log_id, test_data_dict=test_data_dict)
+            finally:
+                bg_db.close()
         finally:
-            bg_db.close()
+            loc_db.close()
 
     test_data_dict = test_data.dict() if test_data else None
     background_tasks.add_task(background_sync_task, log_id, host, port, connection_name, test_data_dict)
@@ -456,19 +922,43 @@ def start_sync(background_tasks: BackgroundTasks, test_data: Optional[TestConfig
     return {"status": "SUCCESS", "message": "Sync started.", "log_id": log_id}
 
 @app.get("/api/sync/progress/{log_id}")
-def sync_progress(log_id: int, db: Session = Depends(get_db)):
+def sync_progress(log_id: int, local_db: Session = Depends(get_local_db)):
     """Poll for the current progress of a sync."""
-    log_entry = db.query(SyncLog).filter(SyncLog.id == log_id).first()
-    if not log_entry:
-        raise HTTPException(status_code=404, detail="Log entry not found")
-        
-    return {
-        "log_id": log_entry.id,
-        "status": log_entry.status,
-        "records_fetched": log_entry.records_fetched,
-        "message": log_entry.message,
-        "response_payload": log_entry.response_payload
-    }
+    target_cfg = local_db.query(SyncConfig).order_by(SyncConfig.id.desc()).first()
+    if target_cfg:
+        try:
+            eng = get_engine_for_config(target_cfg, local_db)
+            SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+            with SessionLocal() as s:
+                log_entry = s.query(SyncLog).filter(SyncLog.id == log_id).first()
+                if not log_entry:
+                    log_entry = s.query(SyncLog).filter(SyncLog.connection_name == target_cfg.connection_name).order_by(SyncLog.id.desc()).first()
+                if log_entry:
+                    return {
+                        "log_id": log_entry.id,
+                        "status": log_entry.status,
+                        "records_fetched": log_entry.records_fetched,
+                        "message": log_entry.message
+                    }
+        except Exception:
+            pass
+
+    try:
+        eng = get_mysql_engine(local_db)
+        SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+        with SessionLocal() as s:
+            log_entry = s.query(SyncLog).filter(SyncLog.id == log_id).first()
+            if log_entry:
+                return {
+                    "log_id": log_entry.id,
+                    "status": log_entry.status,
+                    "records_fetched": log_entry.records_fetched,
+                    "message": log_entry.message
+                }
+    except Exception:
+        pass
+
+    raise HTTPException(status_code=404, detail="Log entry not found")
 
 import urllib.parse
 from sqlalchemy import create_engine as sa_create_engine
@@ -488,6 +978,7 @@ def save_mysql_config_api(config_data: MysqlConfigSchema, db: Session = Depends(
         config = MysqlConfig()
         db.add(config)
         
+    config.db_type = (config_data.db_type or "mysql").lower()
     config.host = config_data.host
     config.port = config_data.port
     config.username = config_data.username
@@ -495,40 +986,82 @@ def save_mysql_config_api(config_data: MysqlConfigSchema, db: Session = Depends(
     config.database_name = config_data.database_name
     db.commit()
     
-    # Try to connect and create the internal tables in the new MySQL database
+    # Try to connect and create the database if not exists, and create tables in the database
     try:
         encoded_password = urllib.parse.quote_plus(config_data.password or "")
-        server_url = f"mysql+pymysql://{config_data.username}:{encoded_password}@{config_data.host}:{config_data.port}/"
-        server_engine = sa_create_engine(server_url)
-        with server_engine.connect() as conn:
-            conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{config_data.database_name}`"))
+        db_type = (config_data.db_type or "mysql").lower()
+        
+        if db_type == "sqlserver":
+            # In SQL Server, connect to master to check/create database
+            server_url = build_engine_url(db_type, config_data.host, config_data.port, config_data.username, config_data.password, "master")
+            server_engine = _safe_create_engine(server_url, db_type=db_type, isolation_level="AUTOCOMMIT")
+            with server_engine.connect() as conn:
+                conn.execute(text(f"IF NOT EXISTS (SELECT name FROM sys.databases WHERE name = N'{config_data.database_name}') CREATE DATABASE [{config_data.database_name}]"))
+        else:
+            # In MySQL, connect to server without database
+            server_url = f"mysql+pymysql://{config_data.username}:{encoded_password}@{config_data.host}:{config_data.port}/"
+            server_engine = sa_create_engine(server_url)
+            with server_engine.connect() as conn:
+                conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{config_data.database_name}`"))
             
         engine = get_mysql_engine(db)
         Base.metadata.create_all(bind=engine)
     except Exception as e:
-        logger.error(f"Failed to create tables in target MySQL database: {e}")
+        logger.error(f"Failed to create tables in target database: {e}")
         raise HTTPException(status_code=500, detail=f"Configuration saved, but failed to initialize tables: {str(e)}")
         
-    return {"message": "MySQL Configuration saved successfully"}
+    return {"message": "Database Configuration saved successfully"}
 
 @app.post("/api/mysql/validate")
 def validate_mysql_config(config_data: MysqlConfigSchema):
     try:
-        # URL encode password in case it has special chars like @
         encoded_password = urllib.parse.quote_plus(config_data.password or "")
+        db_type = (config_data.db_type or "mysql").lower()
         
-        # Connect to MySQL server WITHOUT specifying database name first to create it if missing
-        server_url = f"mysql+pymysql://{config_data.username}:{encoded_password}@{config_data.host}:{config_data.port}/"
-        server_engine = sa_create_engine(server_url)
-        with server_engine.connect() as conn:
-            conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{config_data.database_name}`"))
+        if db_type == "sqlserver":
+            # Check if database already exists or needs to be created
+            server_url = build_engine_url(db_type, config_data.host, config_data.port, config_data.username, config_data.password, "master")
+            server_engine = _safe_create_engine(server_url, db_type=db_type, isolation_level="AUTOCOMMIT")
+            db_existed = False
+            with server_engine.connect() as conn:
+                exists_row = conn.execute(text(f"SELECT name FROM sys.databases WHERE name = N'{config_data.database_name}'")).fetchone()
+                db_existed = exists_row is not None
+                if not db_existed:
+                    conn.execute(text(f"CREATE DATABASE [{config_data.database_name}]"))
 
-        # Now test connection to the specific database
-        test_url = f"mysql+pymysql://{config_data.username}:{encoded_password}@{config_data.host}:{config_data.port}/{config_data.database_name}"
-        test_engine = sa_create_engine(test_url)
-        with test_engine.connect() as conn:
-            pass # successful connection
-        return {"status": "SUCCESS", "message": "MySQL Connection Successful & DB Ready"}
+            # Now test connection to the specific database
+            test_url = build_engine_url(db_type, config_data.host, config_data.port, config_data.username, config_data.password, config_data.database_name)
+            test_engine = _safe_create_engine(test_url, db_type=db_type)
+            with test_engine.connect() as conn:
+                pass # successful connection
+            msg = (
+                f"Connected to existing SQL Server database '{config_data.database_name}'."
+                if db_existed
+                else f"New SQL Server database '{config_data.database_name}' created & connected!"
+            )
+            return {"status": "SUCCESS", "message": msg}
+        else:
+            # Connect to MySQL server WITHOUT specifying database name first to check/create it
+            server_url = f"mysql+pymysql://{config_data.username}:{encoded_password}@{config_data.host}:{config_data.port}/"
+            server_engine = sa_create_engine(server_url)
+            db_existed = False
+            with server_engine.connect() as conn:
+                exists_row = conn.execute(text(f"SHOW DATABASES LIKE '{config_data.database_name}'")).fetchone()
+                db_existed = exists_row is not None
+                if not db_existed:
+                    conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{config_data.database_name}`"))
+
+            # Now test connection to the specific database
+            test_url = f"mysql+pymysql://{config_data.username}:{encoded_password}@{config_data.host}:{config_data.port}/{config_data.database_name}"
+            test_engine = sa_create_engine(test_url)
+            with test_engine.connect() as conn:
+                pass # successful connection
+            msg = (
+                f"Connected to existing MySQL database '{config_data.database_name}'."
+                if db_existed
+                else f"New MySQL database '{config_data.database_name}' created & connected!"
+            )
+            return {"status": "SUCCESS", "message": msg}
     except OperationalError as e:
         raise HTTPException(status_code=400, detail=f"Connection failed: {str(e.orig)}")
     except Exception as e:

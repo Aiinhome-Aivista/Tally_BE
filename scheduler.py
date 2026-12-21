@@ -1,6 +1,7 @@
 import logging
 import os
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from database.config import LocalSessionLocal
@@ -13,8 +14,8 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-# Initialize scheduler
-scheduler = BackgroundScheduler()
+# Initialize scheduler with 1 worker so scheduled jobs run sequentially in a queue
+scheduler = BackgroundScheduler(executors={'default': ThreadPoolExecutor(1)})
 
 def sync_connection_job(connection_name: str):
     """Job that runs periodically for a specific connection."""
@@ -25,18 +26,7 @@ def sync_connection_job(connection_name: str):
     local_db = LocalSessionLocal()
     db = None
     try:
-        try:
-            from main import get_mysql_engine
-            engine = get_mysql_engine(local_db)
-            SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-            db = SessionLocal()
-        except Exception as e:
-            err_msg = f"Failed to get MySQL connection: {e}"
-            print(f"[SCHEDULER] [FAILED] '{connection_name}': {err_msg}", flush=True)
-            logger.error(f"Failed to get MySQL connection in scheduler for {connection_name}: {e}")
-            return
-
-        config = db.query(SyncConfig).filter(SyncConfig.connection_name == connection_name).first()
+        config = local_db.query(SyncConfig).filter(SyncConfig.connection_name == connection_name).first()
         if not config:
             print(f"[SCHEDULER] [WARNING] Connection '{connection_name}' not found. Skipping.", flush=True)
             logger.warning(f"Connection '{connection_name}' not found. Skipping sync.")
@@ -47,6 +37,31 @@ def sync_connection_job(connection_name: str):
         if not timing or timing in ["inactive", "off", "0", "none"]:
             print(f"[SCHEDULER] [INFO] '{connection_name}' is inactive. Skipping.", flush=True)
             logger.info(f"Scheduler for '{connection_name}' is inactive. Skipping.")
+            return
+
+        try:
+            from main import get_engine_for_config
+            engine = get_engine_for_config(config, local_db)
+            SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+            db = SessionLocal()
+        except Exception as e:
+            err_msg = f"Failed to get target database connection: {e}"
+            print(f"[SCHEDULER] [FAILED] '{connection_name}': {err_msg}", flush=True)
+            logger.error(f"Failed to get target database connection in scheduler for {connection_name}: {e}")
+            return
+
+        # Double check if still active
+        timing = (config.scheduler_timing or "").strip().lower()
+        if not timing or timing in ["inactive", "off", "0", "none"]:
+            print(f"[SCHEDULER] [INFO] '{connection_name}' is inactive. Skipping.", flush=True)
+            logger.info(f"Scheduler for '{connection_name}' is inactive. Skipping.")
+            return
+
+        from models import SyncLog
+        running_sync = db.query(SyncLog).filter(SyncLog.status == "IN_PROGRESS").first()
+        if running_sync:
+            print(f"[SCHEDULER] [SKIP] Skipping '{connection_name}': '{running_sync.connection_name}' is already IN_PROGRESS.", flush=True)
+            logger.info(f"Skipping scheduled sync for '{connection_name}': '{running_sync.connection_name}' is already IN_PROGRESS.")
             return
 
         host = config.tally_host
@@ -81,18 +96,8 @@ def sync_job():
 def update_scheduler_job():
     """Update or add sync jobs connection-wise based on database configuration."""
     local_db = LocalSessionLocal()
-    db = None
     try:
-        try:
-            from main import get_mysql_engine
-            engine = get_mysql_engine(local_db)
-            SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-            db = SessionLocal()
-        except Exception as e:
-            logger.error(f"Failed to connect to MySQL to check scheduler config: {e}")
-            return
-            
-        configs = db.query(SyncConfig).all()
+        configs = local_db.query(SyncConfig).all()
         active_connection_names = {c.connection_name for c in configs}
 
         # Remove old global legacy job if exists
@@ -132,6 +137,14 @@ def update_scheduler_job():
             if ' ' in timing:
                 trigger = CronTrigger.from_crontab(timing)
                 logger.info(f"Scheduling connection '{config.connection_name}' with cron: {timing}")
+            elif timing.startswith('daily:'):
+                try:
+                    _, hh, mm = timing.split(':')
+                    trigger = CronTrigger(hour=int(hh), minute=int(mm))
+                    logger.info(f"Scheduling connection '{config.connection_name}' daily at {hh}:{mm}.")
+                except Exception:
+                    trigger = CronTrigger(hour=0, minute=0)
+                    logger.warning(f"Invalid daily time format '{timing}' for '{config.connection_name}', defaulting to midnight.")
             elif timing == 'daily':
                 trigger = CronTrigger(hour=0, minute=0)
                 logger.info(f"Scheduling connection '{config.connection_name}' daily at midnight.")
@@ -159,8 +172,6 @@ def update_scheduler_job():
     except Exception as e:
         logger.error(f"Error updating connection scheduler jobs: {e}")
     finally:
-        if db:
-            db.close()
         local_db.close()
 
 def start_scheduler():
