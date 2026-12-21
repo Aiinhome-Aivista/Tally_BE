@@ -26,6 +26,9 @@ class SyncConfig(LocalBase):
     db_port = Column(Integer, nullable=True)
     db_username = Column(String(255), nullable=True)
     db_password = Column(String(255), nullable=True)
+    individual_entity = Column(String(10), default="Yes", nullable=True)
+    primary_table = Column(String(10), default="Yes", nullable=True)
+    primary_connection_name = Column(String(255), nullable=True)
 
 class RemoteSyncConfig(Base):
     __tablename__ = "sync_config"
