@@ -117,9 +117,11 @@ class SyncService:
             
             # If this is a dependent child table (individual_entity='No' and primary_table='No'),
             # use the start last_alter_id from its Primary Table connection to prevent data mismatch.
+            raw_ind = getattr(config, "individual_entity", True)
+            is_ind = raw_ind if isinstance(raw_ind, bool) else str(raw_ind or "Yes").strip().lower() == "yes"
             is_child_table = (
-                (getattr(config, "individual_entity", "Yes") or "Yes").strip().lower() == "no"
-                and (getattr(config, "primary_table", "Yes") or "Yes").strip().lower() == "no"
+                not is_ind
+                and str(getattr(config, "primary_table", "Yes") or "Yes").strip().lower() == "no"
                 and bool(getattr(config, "primary_connection_name", None))
             )
             if is_child_table:

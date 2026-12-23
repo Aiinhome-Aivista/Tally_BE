@@ -139,21 +139,19 @@ def update_scheduler_job():
                         pass
 
         def _sync_sort_key(cfg):
-            comp = (cfg.company_name or "").strip().lower()
-            ind = (getattr(cfg, "individual_entity", "Yes") or "Yes").strip().lower()
-            pri = (getattr(cfg, "primary_table", "Yes") or "Yes").strip().lower()
-            if ind == "yes":
-                tier = 0
-            elif pri == "yes":
-                tier = 1
+            comp = str(cfg.company_name or "").strip().lower()
+            raw_ind = getattr(cfg, "individual_entity", True)
+            if isinstance(raw_ind, bool):
+                is_ind = raw_ind
             else:
-                tier = 2
+                is_ind = str(raw_ind or "Yes").strip().lower() == "yes"
+            tier = 0 if is_ind else 1
             return (comp, tier, cfg.id or 0)
 
         # Schedule or remove jobs per connection (ordered by company -> Individual -> Primary -> Child)
         for config in sorted(configs, key=_sync_sort_key):
             job_id = f"sync_conn_{config.connection_name}"
-            timing = (config.scheduler_timing or "").strip().lower()
+            timing = str(config.scheduler_timing or "").strip().lower()
             
             # Check if active
             if not timing or timing in ["inactive", "off", "0", "none"]:

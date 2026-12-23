@@ -413,9 +413,7 @@ def get_config(local_db: Session = Depends(get_local_db)):
             "db_port": config.db_port,
             "db_username": config.db_username,
             "db_password": config.db_password,
-            "individual_entity": config.individual_entity or "Yes",
-            "primary_table": config.primary_table or "Yes",
-            "primary_connection_name": config.primary_connection_name,
+            "individual_entity": config.individual_entity if config.individual_entity is not None else True,
             "last_alter_id": config.last_alter_id or 0,
             "total_rows": total_rows
         })
