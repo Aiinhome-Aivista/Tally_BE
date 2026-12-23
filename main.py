@@ -337,6 +337,7 @@ def get_config(local_db: Session = Depends(get_local_db)):
     
     configs = local_db.query(SyncConfig).order_by(SyncConfig.id.desc()).all()
     result = []
+    _tables_cache = {}
     for config in configs:
         db_name = config.database_name or ""
         total_rows = 0
@@ -345,10 +346,13 @@ def get_config(local_db: Session = Depends(get_local_db)):
         if table_name:
             try:
                 target_engine = get_engine_for_config(config, local_db)
-                from sqlalchemy import inspect
-                inspector = inspect(target_engine)
-                all_tables = inspector.get_table_names()
-                all_tables_lower = {t.lower(): t for t in all_tables}
+                cache_key = str(target_engine.url)
+                if cache_key not in _tables_cache:
+                    from sqlalchemy import inspect
+                    inspector = inspect(target_engine)
+                    all_tables = inspector.get_table_names()
+                    _tables_cache[cache_key] = {t.lower(): t for t in all_tables}
+                all_tables_lower = _tables_cache[cache_key]
                 
                 matched_table = None
                 if "tally_table_metadata" in all_tables_lower:
@@ -496,6 +500,22 @@ def stop_running_sync(payload: dict, local_db: Session = Depends(get_local_db)):
     return {"status": "stopped", "updated": updated}
 
 
+def _ensure_remote_individual_entity_col(target_engine):
+    try:
+        is_mssql = target_engine.dialect.name == "mssql"
+        with target_engine.begin() as conn:
+            if is_mssql:
+                conn.execute(text(
+                    "IF COL_LENGTH('dbo.sync_config', 'individual_entity') IS NULL "
+                    "ALTER TABLE [dbo].[sync_config] ADD [individual_entity] BIT NULL CONSTRAINT DF_sync_config_individual_entity DEFAULT 1 WITH VALUES"
+                ))
+            else:
+                res = conn.execute(text("SHOW COLUMNS FROM sync_config LIKE 'individual_entity'")).fetchone()
+                if not res:
+                    conn.execute(text("ALTER TABLE sync_config ADD COLUMN individual_entity TINYINT(1) DEFAULT 1"))
+    except Exception:
+        pass
+
 @app.post("/api/config")
 def update_config(config_data: ConfigSchema, local_db: Session = Depends(get_local_db)):
     if not config_data.connection_name or not config_data.connection_name.strip():
@@ -539,6 +559,7 @@ def update_config(config_data: ConfigSchema, local_db: Session = Depends(get_loc
     try:
         target_engine = get_engine_for_config(config, local_db)
         Base.metadata.create_all(bind=target_engine)
+        _ensure_remote_individual_entity_col(target_engine)
         TargetSession = sessionmaker(autocommit=False, autoflush=False, bind=target_engine)
         with TargetSession() as target_session:
             remote_cfg = target_session.query(RemoteSyncConfig).filter(RemoteSyncConfig.connection_name == config_data.connection_name.strip()).first()
