@@ -530,9 +530,6 @@ def update_config(config_data: ConfigSchema, local_db: Session = Depends(get_loc
         config.db_username = config_data.db_username
     if config_data.db_password is not None:
         config.db_password = config_data.db_password
-    config.individual_entity = config_data.individual_entity or "Yes"
-    config.primary_table = "Yes" if config.individual_entity == "Yes" else (config_data.primary_table or "Yes")
-    config.primary_connection_name = None if (config.individual_entity == "Yes" or config.primary_table == "Yes") else config_data.primary_connection_name
     if config_data.dynamic_filters:
         config.dynamic_filters = json.dumps(config_data.dynamic_filters)
     local_db.add(config)
@@ -593,9 +590,6 @@ def modify_config(connection_name: str, config_data: ConfigSchema, local_db: Ses
         config.db_username = config_data.db_username
     if config_data.db_password is not None:
         config.db_password = config_data.db_password
-    config.individual_entity = config_data.individual_entity or "Yes"
-    config.primary_table = "Yes" if config.individual_entity == "Yes" else (config_data.primary_table or "Yes")
-    config.primary_connection_name = None if (config.individual_entity == "Yes" or config.primary_table == "Yes") else config_data.primary_connection_name
     import json
     config.scheduler_timing = config_data.scheduler_timing
     config.individual_entity = config_data.individual_entity if config_data.individual_entity is not None else True
