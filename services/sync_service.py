@@ -239,6 +239,7 @@ class SyncService:
                     else:
                         chunk_end = chunk_start + chunk_size
                     range_record_count = 0
+                    range_max_alter_id = 0
                     chunk_payload = tpl.replace("{LAST_ALTER_ID}", str(chunk_start)).replace("{END_ALTER_ID}", str(chunk_end))
                     range_num += 1
                     logger.info(f"Fetching Alter ID range #{range_num}: {chunk_start + 1}-{chunk_end}")
@@ -246,9 +247,19 @@ class SyncService:
                     stream = self.tally_service._send_request_stream(chunk_payload)
                     for rec, ent in self.tally_service.parse_xml_iteratively(stream):
                         range_record_count += 1
+                        if isinstance(rec, dict):
+                            for ak in ("ALTERID", "alter_id", "AlterId", "alterid"):
+                                if ak in rec and str(rec[ak]).strip().isdigit():
+                                    val = int(str(rec[ak]).strip())
+                                    if val > range_max_alter_id:
+                                        range_max_alter_id = val
+                                    break
                         yield rec, ent
                     if range_record_count == 0 and target_end_alter_id is None:
                         logger.info(f"Alter ID range #{range_num} ({chunk_start + 1}-{chunk_end}) returned 0 records; stopping batch sync.")
+                        break
+                    if range_max_alter_id > 0 and range_max_alter_id <= chunk_start and target_end_alter_id is None:
+                        logger.info(f"Alter ID range #{range_num} ({chunk_start + 1}-{chunk_end}) returned max Alter ID {range_max_alter_id} <= {chunk_start} (Tally ignored Alter ID filter); stopping batch sync.")
                         break
                     chunk_stats = getattr(self.tally_service, "last_xml_stats", {}) or {}
                     if aggregate_stats is None:
