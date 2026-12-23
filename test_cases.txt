@@ -1,0 +1,110 @@
+================================================================================
+TALLY SYNC - FULL TEST CASES (FROM SCRATCH / 0) - MYSQL & SQL SERVER
+================================================================================
+Reports Covered:
+- Master / Individual Entity = Yes: LedgerMaster, ItemMaster (or any independent report)
+- Voucher / Individual Entity = No:  VCHLEVEL, VCHLED, VCHINV, VCHBILLALLO, VCHCC, VCHINOUT
+
+--------------------------------------------------------------------------------
+1. CONNECTION SETUP & DB MIGRATION
+--------------------------------------------------------------------------------
+TC-01: Create Connections (MySQL & SQL Server)
+  - Create Master connections (e.g., LedgerMaster, ItemMaster) with:
+      Individual Entity = Yes (Master / Independent)
+  - Create Voucher connections (VCHLEVEL, VCHLED, VCHINV, VCHBILLALLO, VCHCC, VCHINOUT) with:
+      Individual Entity = No (Voucher / Dependent)
+  - Verify in Edit modal: Individual Entity value (Yes/No) loads properly.
+  - Verify in SQLite (`data/tally_sync_local.db` -> `sync_config` table):
+      `SELECT connection_name, company_name, individual_entity, last_alter_id FROM sync_config;`
+      Expected: `individual_entity` = 1 for Yes, 0 for No; `last_alter_id` = 0 initially.
+
+--------------------------------------------------------------------------------
+2. INITIAL FULL SYNC (FROM 0) - BOTH MYSQL & SQL SERVER
+--------------------------------------------------------------------------------
+TC-02: First-Time Sync All (last_alter_id = 0)
+  - Action: Click "Sync All".
+  - Expected UI Behaviour:
+      1. Runs ONE connection at a time (sequentially).
+      2. Only the currently running row shows spinner; Edit & Delete buttons are disabled for that row.
+      3. Company-wise order:
+         - First: Individual Entity = Yes (LedgerMaster, ItemMaster)
+         - Second: Calls `/api/tally/getlastalterid` once for the company
+         - Third: Individual Entity = No (VCHLEVEL, VCHLED, VCHINV, VCHBILLALLO, VCHCC, VCHINOUT)
+  - Expected DB Checks (MySQL & SQL Server):
+      - Tables created automatically for each report.
+      - Row counts in DB match `Rows Processed` in UI.
+      - `SELECT MAX(ALTERID) FROM <table_name>;` matches `Last Alter ID` in UI.
+      - `SELECT connection_name, status, records_fetched, start_alter_id, end_alter_id FROM sync_logs ORDER BY id DESC;`
+        Expected: Status = `SUCCESS` for all.
+
+--------------------------------------------------------------------------------
+3. INCREMENTAL SYNC & DATA CONSISTENCY (MAIN REQUIREMENT)
+--------------------------------------------------------------------------------
+TC-03: New / Altered Voucher in Tally During Sync
+  - Precondition: Initial sync completed (`last_alter_id > 0`).
+  - Action:
+      1. Create/edit a voucher in TallyPrime (new Alter ID generated).
+      2. Run "Sync All".
+  - Expected Behaviour:
+      1. Individual Entity = Yes connections run first (in 500-batches until 0 records).
+      2. `getlastalterid` is fetched once for the company (e.g., `615000`).
+      3. All Individual Entity = No connections (VCHLEVEL, VCHLED, VCHINV, VCHBILLALLO, VCHCC, VCHINOUT)
+         sync up to the EXACT same `615000`.
+  - Expected DB Checks (MySQL & SQL Server):
+      - Check `MAX(ALTERID)` across all voucher tables:
+        `SELECT MAX(ALTERID) FROM vchlevel;`
+        `SELECT MAX(ALTERID) FROM vchled;`
+        `SELECT MAX(ALTERID) FROM vchinv;`
+        `SELECT MAX(ALTERID) FROM vchbillallo;`
+        Expected: All voucher tables have consistent data up to the same Alter ID range (no missing child rows for a synced header).
+      - Check no duplicate rows inserted for the same unique key.
+
+--------------------------------------------------------------------------------
+4. MULTIPLE COMPANIES
+--------------------------------------------------------------------------------
+TC-04: Two Different Tally Companies Configured
+  - Setup: Company A (Master + Voucher) and Company B (Master + Voucher).
+  - Action: Run "Sync All".
+  - Expected Behaviour:
+      - Company A's Individual (Yes) -> Company A's `getlastalterid` -> Company A's Dependent (No) finishes completely FIRST.
+      - Only THEN Company B starts (Yes -> `getlastalterid` -> No).
+
+--------------------------------------------------------------------------------
+5. MANUAL / SINGLE PLAY BUTTON
+--------------------------------------------------------------------------------
+TC-05: Single Connection Play (▶)
+  - Action: Click Play (▶) on any single connection (e.g., VCHLED).
+  - Expected Behaviour:
+      - Only that single connection runs immediately (without running other connections).
+      - Updates its own `last_alter_id` and `sync_logs` with `SUCCESS`.
+
+--------------------------------------------------------------------------------
+6. AUTO SYNC SCHEDULER (DAILY + TIME & SEQUENTIAL)
+--------------------------------------------------------------------------------
+TC-06: Daily + Time Schedule
+  - Action: Edit a connection -> Turn ON Auto Sync Scheduler -> Select `Daily` -> Set Time (e.g., 2 mins from now) -> Save.
+  - Expected Behaviour:
+      - Triggers automatically at the exact configured time.
+      - If multiple connections share the same time, they run ONE BY ONE (never in parallel).
+      - If `Sync All` is already running (`IN_PROGRESS`), Scheduler skips instead of starting a duplicate sync.
+
+--------------------------------------------------------------------------------
+7. FAILURE, TIMEOUT & EDGE CASES
+--------------------------------------------------------------------------------
+TC-07: Tally Closed / Unreachable
+  - Action: Close TallyPrime and click "Sync All" or Play (▶).
+  - Expected Behaviour:
+      - Fails fast (~10 seconds), does NOT hang `.exe`.
+      - Compact Error card shown in Logs.
+
+TC-08: Database Down (MySQL / SQL Server Stopped)
+  - Action: Stop MySQL / SQL Server service and run sync.
+  - Expected Behaviour:
+      - Fails fast (~10 seconds), does NOT hang `.exe`.
+      - Exact DB connection error shown in Logs.
+
+TC-09: Backend Stopped Mid-Sync
+  - Action: Stop backend/exe while a row is `IN_PROGRESS`.
+  - Expected Behaviour:
+      - UI clears `IN_PROGRESS` spinner to `ERROR` instead of spinning forever.
+================================================================================

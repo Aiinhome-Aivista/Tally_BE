@@ -276,12 +276,14 @@ class ConfigSchema(BaseModel):
     unique_key_field: Optional[str] = None
     dynamic_filters: Optional[dict] = None
     database_name: Optional[str] = None
+    target_end_alter_id: Optional[int] = None
     db_type: Optional[str] = "mysql"
     db_host: Optional[str] = None
     db_port: Optional[int] = None
     db_username: Optional[str] = None
     db_password: Optional[str] = None
     total_rows: Optional[int] = 0
+    individual_entity: Optional[bool] = True
 
 class TestConfigSchema(BaseModel):
     connection_name: Optional[str] = None
@@ -295,6 +297,7 @@ class TestConfigSchema(BaseModel):
     unique_key_field: Optional[str] = None
     dynamic_filters: Optional[dict] = None
     database_name: Optional[str] = None
+    target_end_alter_id: Optional[int] = None
 
 class MysqlConfigSchema(BaseModel):
     db_type: Optional[str] = "mysql"
@@ -396,6 +399,7 @@ def get_config(local_db: Session = Depends(get_local_db)):
             "company_name": config.company_name or "",
             "report_name": config.report_name or "",
             "scheduler_timing": config.scheduler_timing or "",
+            "individual_entity": config.individual_entity if config.individual_entity is not None else True,
             "file_format": config.file_format or "XML",
             "request_xml": config.request_xml or "",
             "unique_key_field": config.unique_key_field or "",
@@ -414,12 +418,16 @@ def get_config(local_db: Session = Depends(get_local_db)):
 
 @app.get("/api/sync/live-status")
 def get_live_sync_status(local_db: Session = Depends(get_local_db)):
-    """Lightweight non-blocking endpoint for AJAX polling: returns latest sync status & row count from SyncLog without heavy table COUNT(*) queries."""
+    """Lightweight non-blocking endpoint for AJAX polling: returns latest sync status & row count."""
+    from services.sync_service import LIVE_SYNC_STATE
     configs = local_db.query(SyncConfig).order_by(SyncConfig.id.desc()).all()
     statuses = {}
     for cfg in configs:
         cname = cfg.connection_name
         if not cname:
+            continue
+        if cname in LIVE_SYNC_STATE and LIVE_SYNC_STATE[cname].get("status") == "IN_PROGRESS":
+            statuses[cname] = LIVE_SYNC_STATE[cname]
             continue
         try:
             engine = get_engine_for_config(cfg, local_db)
@@ -501,6 +509,7 @@ def update_config(config_data: ConfigSchema, local_db: Session = Depends(get_loc
     config.company_name = config_data.company_name
     config.report_name = config_data.report_name
     config.scheduler_timing = config_data.scheduler_timing
+    config.individual_entity = config_data.individual_entity if config_data.individual_entity is not None else True
     import json
     config.file_format = config_data.file_format
     config.request_xml = config_data.request_xml
@@ -538,6 +547,7 @@ def update_config(config_data: ConfigSchema, local_db: Session = Depends(get_loc
                     report_name=config_data.report_name,
                     request_xml=config_data.request_xml,
                     scheduler_timing=config_data.scheduler_timing,
+                    individual_entity=config_data.individual_entity if config_data.individual_entity is not None else True,
                     file_format=config_data.file_format,
                     database_name=config_data.database_name
                 )
@@ -578,6 +588,7 @@ def modify_config(connection_name: str, config_data: ConfigSchema, local_db: Ses
         config.db_password = config_data.db_password
     import json
     config.scheduler_timing = config_data.scheduler_timing
+    config.individual_entity = config_data.individual_entity if config_data.individual_entity is not None else True
     config.file_format = config_data.file_format
     config.request_xml = config_data.request_xml
     config.unique_key_field = config_data.unique_key_field
@@ -598,6 +609,7 @@ def modify_config(connection_name: str, config_data: ConfigSchema, local_db: Ses
                 remote_cfg.report_name = config_data.report_name
                 remote_cfg.request_xml = config_data.request_xml
                 remote_cfg.scheduler_timing = config_data.scheduler_timing
+                remote_cfg.individual_entity = config_data.individual_entity if config_data.individual_entity is not None else True
                 remote_cfg.file_format = config_data.file_format
                 remote_cfg.database_name = config_data.database_name
                 target_session.commit()
@@ -910,7 +922,12 @@ def start_sync(background_tasks: BackgroundTasks, test_data: Optional[TestConfig
             bg_db = SessionLocal()
             try:
                 service = SyncService(bg_db, host, port)
-                service.run_sync(connection_name=connection_name, log_id=log_id, test_data_dict=test_data_dict)
+                service.run_sync(
+                    connection_name=connection_name,
+                    log_id=log_id,
+                    test_data_dict=test_data_dict,
+                    target_end_alter_id=(test_data_dict or {}).get("target_end_alter_id")
+                )
             finally:
                 bg_db.close()
         finally:
@@ -921,9 +938,36 @@ def start_sync(background_tasks: BackgroundTasks, test_data: Optional[TestConfig
     
     return {"status": "SUCCESS", "message": "Sync started.", "log_id": log_id}
 
+@app.post("/api/tally/getlastalterid")
+def get_tally_last_alter_id(payload: TestConfigSchema):
+    """Fetch GETLASTALTERID from Tally for a given company."""
+    import re as _re
+    from services.tally_service import TallyService
+    host = payload.tally_host or "localhost"
+    port = payload.tally_port or 9000
+    company = payload.company_name or ""
+    if not company:
+        raise HTTPException(status_code=400, detail="Company name is required.")
+    xml = (
+        "<ENVELOPE>"
+        "<HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST><TYPE>DATA</TYPE><ID>getlastalterid</ID></HEADER>"
+        "<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>XML</SVEXPORTFORMAT>"
+        f"<SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY>"
+        "</STATICVARIABLES></DESC></BODY></ENVELOPE>"
+    )
+    tally_svc = TallyService(host, port)
+    resp = tally_svc._send_request(xml)
+    match = _re.search(r"<GETLASTALTERID>\s*(\d+)\s*</GETLASTALTERID>", resp or "", _re.IGNORECASE)
+    if not match:
+        raise HTTPException(status_code=502, detail=f"Tally did not return GETLASTALTERID for company '{company}'.")
+    return {"last_alter_id": int(match.group(1))}
+
 @app.get("/api/sync/progress/{log_id}")
 def sync_progress(log_id: int, local_db: Session = Depends(get_local_db)):
     """Poll for the current progress of a sync."""
+    from services.sync_service import LIVE_PROGRESS_STATE
+    if log_id in LIVE_PROGRESS_STATE and LIVE_PROGRESS_STATE[log_id].get("status") == "IN_PROGRESS":
+        return LIVE_PROGRESS_STATE[log_id]
     target_cfg = local_db.query(SyncConfig).order_by(SyncConfig.id.desc()).first()
     if target_cfg:
         try:

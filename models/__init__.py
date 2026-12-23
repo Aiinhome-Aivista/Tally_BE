@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, DateTime, Text
+from sqlalchemy import Column, Integer, String, DateTime, Text, Boolean
 from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.sql import func
 from database.config import Base, LocalBase
@@ -21,11 +21,13 @@ class SyncConfig(LocalBase):
     unique_key_field = Column(String(100), nullable=True)
     dynamic_filters = Column(Text, nullable=True)
     database_name = Column(String(255), nullable=True)
+    individual_entity = Column(Boolean, default=True, nullable=True)
     db_type = Column(String(50), default="mysql", nullable=True)
     db_host = Column(String(255), nullable=True)
     db_port = Column(Integer, nullable=True)
     db_username = Column(String(255), nullable=True)
     db_password = Column(String(255), nullable=True)
+    individual_entity = Column(Boolean, default=True, nullable=True)
 
 class RemoteSyncConfig(Base):
     __tablename__ = "sync_config"
@@ -45,6 +47,7 @@ class RemoteSyncConfig(Base):
     unique_key_field = Column(String(100), nullable=True)
     dynamic_filters = Column(Text, nullable=True)
     database_name = Column(String(255), nullable=True)
+    individual_entity = Column(Boolean, default=True, nullable=True)
 
 class SyncLog(Base):
     __tablename__ = "sync_logs"

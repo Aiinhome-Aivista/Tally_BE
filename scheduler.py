@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 # Initialize scheduler with 1 worker so scheduled jobs run sequentially in a queue
 scheduler = BackgroundScheduler(executors={'default': ThreadPoolExecutor(1)})
 
-def sync_connection_job(connection_name: str):
+def sync_connection_job(connection_name: str, target_end_alter_id: int = None):
     """Job that runs periodically for a specific connection."""
     print(f"\n=======================================================", flush=True)
     print(f"[SCHEDULER] Auto-Sync Triggered for: '{connection_name}'", flush=True)
@@ -68,8 +68,28 @@ def sync_connection_job(connection_name: str):
         port = config.tally_port
         
         print(f"[SCHEDULER] [RUNNING] Syncing '{connection_name}' ({host}:{port}) ...", flush=True)
+        if config.individual_entity is False and target_end_alter_id is None and config.company_name:
+            try:
+                import re as _re
+                from services.tally_service import TallyService
+                last_xml = (
+                    "<ENVELOPE>"
+                    "<HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST><TYPE>DATA</TYPE><ID>getlastalterid</ID></HEADER>"
+                    "<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>XML</SVEXPORTFORMAT>"
+                    f"<SVCURRENTCOMPANY>{config.company_name}</SVCURRENTCOMPANY>"
+                    "</STATICVARIABLES></DESC></BODY></ENVELOPE>"
+                )
+                last_resp = TallyService(host, port)._send_request(last_xml)
+                last_match = _re.search(r"<GETLASTALTERID>\s*(\d+)\s*</GETLASTALTERID>", last_resp or "", _re.IGNORECASE)
+                if not last_match:
+                    raise Exception(f"Tally did not return GETLASTALTERID for company '{config.company_name}'.")
+                target_end_alter_id = int(last_match.group(1))
+            except Exception as alter_err:
+                print(f"[SCHEDULER] [ERROR] '{connection_name}': {alter_err}", flush=True)
+                logger.error(f"Failed to fetch GETLASTALTERID in scheduler for {connection_name}: {alter_err}")
+                return
         service = SyncService(db, host, port)
-        service.run_sync(connection_name=config.connection_name)
+        service.run_sync(connection_name=config.connection_name, target_end_alter_id=target_end_alter_id)
         
         # Check latest log status
         from models import SyncLog

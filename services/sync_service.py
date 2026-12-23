@@ -6,13 +6,17 @@ from services.dynamic_db_engine import DynamicDbEngine
 
 logger = logging.getLogger(__name__)
 
+# In-memory live status for instant, non-blocking UI polling
+LIVE_SYNC_STATE = {}
+LIVE_PROGRESS_STATE = {}
+
 class SyncService:
     def __init__(self, db: Session, host: str, port: int):
         self.db = db
         self.tally_service = TallyService(host, port)
         self.db_engine = DynamicDbEngine(db)
 
-    def run_sync(self, connection_name=None, log_id=None, test_data_dict=None):
+    def run_sync(self, connection_name=None, log_id=None, test_data_dict=None, target_end_alter_id=None):
         request_payload = None
         
         # If log_id is not provided (e.g., from scheduler), create one
@@ -27,6 +31,22 @@ class SyncService:
             self.db.commit()
             self.db.refresh(log_entry)
             log_id = log_entry.id
+
+        if connection_name:
+            from datetime import datetime as _dt
+            LIVE_SYNC_STATE[connection_name] = {
+                "status": "IN_PROGRESS",
+                "records_fetched": 0,
+                "last_alter_id": 0,
+                "timestamp": _dt.now().isoformat(),
+            }
+        if log_id:
+            LIVE_PROGRESS_STATE[log_id] = {
+                "log_id": log_id,
+                "status": "IN_PROGRESS",
+                "records_fetched": 0,
+                "message": "Sync started.",
+            }
             
         local_db = None
         # Keep failure logging safe even when setup fails before sync counters
@@ -191,7 +211,12 @@ class SyncService:
                 range_num = 0
                 aggregate_stats = None
                 while True:
-                    chunk_end = chunk_start + chunk_size
+                    if target_end_alter_id is not None:
+                        if chunk_start >= target_end_alter_id:
+                            break
+                        chunk_end = min(chunk_start + chunk_size, target_end_alter_id)
+                    else:
+                        chunk_end = chunk_start + chunk_size
                     range_record_count = 0
                     chunk_payload = tpl.replace("{LAST_ALTER_ID}", str(chunk_start)).replace("{END_ALTER_ID}", str(chunk_end))
                     range_num += 1
@@ -201,7 +226,7 @@ class SyncService:
                     for rec, ent in self.tally_service.parse_xml_iteratively(stream):
                         range_record_count += 1
                         yield rec, ent
-                    if range_record_count == 0:
+                    if range_record_count == 0 and target_end_alter_id is None:
                         logger.info(f"Alter ID range #{range_num} ({chunk_start + 1}-{chunk_end}) returned 0 records; stopping batch sync.")
                         break
                     chunk_stats = getattr(self.tally_service, "last_xml_stats", {}) or {}
@@ -348,6 +373,8 @@ class SyncService:
                         total_inserted += len(batch)
                     total_records += len(batch)
                     logger.info(f"[{entity_name}] Inserted batch of {len(batch)} records. Total: {total_records}")
+                    if connection_name and connection_name in LIVE_SYNC_STATE:
+                        LIVE_SYNC_STATE[connection_name]["records_fetched"] = total_records
                     entity_batches[entity_name] = []
 
                     log_entry = self.db.query(SyncLog).filter(SyncLog.id == log_id).first()
@@ -600,5 +627,9 @@ class SyncService:
                 log_entry.message = _json.dumps(err_audit)
                 self.db.commit()
         finally:
+            if connection_name:
+                LIVE_SYNC_STATE.pop(connection_name, None)
+            if log_id:
+                LIVE_PROGRESS_STATE.pop(log_id, None)
             if local_db:
                 local_db.close()
