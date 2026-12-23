@@ -38,20 +38,9 @@ def init_sqlite_migrations():
             if cols and "db_type" not in cols:
                 conn.execute(text("ALTER TABLE mysql_config ADD COLUMN db_type VARCHAR(50) DEFAULT 'mysql'"))
                 conn.commit()
-<<<<<<< HEAD
             sc_cols = [row[1] for row in conn.execute(text("PRAGMA table_info(sync_config)")).fetchall()]
             if sc_cols and "individual_entity" not in sc_cols:
                 conn.execute(text("ALTER TABLE sync_config ADD COLUMN individual_entity BOOLEAN DEFAULT 1"))
-=======
-            sync_cols = [row[1] for row in conn.execute(text("PRAGMA table_info(sync_config)")).fetchall()]
-            if sync_cols:
-                if "individual_entity" not in sync_cols:
-                    conn.execute(text("ALTER TABLE sync_config ADD COLUMN individual_entity VARCHAR(10) DEFAULT 'Yes'"))
-                if "primary_table" not in sync_cols:
-                    conn.execute(text("ALTER TABLE sync_config ADD COLUMN primary_table VARCHAR(10) DEFAULT 'Yes'"))
-                if "primary_connection_name" not in sync_cols:
-                    conn.execute(text("ALTER TABLE sync_config ADD COLUMN primary_connection_name VARCHAR(255)"))
->>>>>>> 6353c71a069395b0fd78c3cc1ab13bed0fdfac8b
                 conn.commit()
         except Exception:
             pass
