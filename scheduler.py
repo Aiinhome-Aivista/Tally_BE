@@ -138,8 +138,20 @@ def update_scheduler_job():
                     except Exception:
                         pass
 
-        # Schedule or remove jobs per connection
-        for config in configs:
+        def _sync_sort_key(cfg):
+            comp = (cfg.company_name or "").strip().lower()
+            ind = (getattr(cfg, "individual_entity", "Yes") or "Yes").strip().lower()
+            pri = (getattr(cfg, "primary_table", "Yes") or "Yes").strip().lower()
+            if ind == "yes":
+                tier = 0
+            elif pri == "yes":
+                tier = 1
+            else:
+                tier = 2
+            return (comp, tier, cfg.id or 0)
+
+        # Schedule or remove jobs per connection (ordered by company -> Individual -> Primary -> Child)
+        for config in sorted(configs, key=_sync_sort_key):
             job_id = f"sync_conn_{config.connection_name}"
             timing = (config.scheduler_timing or "").strip().lower()
             

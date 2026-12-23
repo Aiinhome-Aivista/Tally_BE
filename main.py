@@ -282,6 +282,9 @@ class ConfigSchema(BaseModel):
     db_port: Optional[int] = None
     db_username: Optional[str] = None
     db_password: Optional[str] = None
+    individual_entity: Optional[str] = "Yes"
+    primary_table: Optional[str] = "Yes"
+    primary_connection_name: Optional[str] = None
     total_rows: Optional[int] = 0
     individual_entity: Optional[bool] = True
 
@@ -410,6 +413,9 @@ def get_config(local_db: Session = Depends(get_local_db)):
             "db_port": config.db_port,
             "db_username": config.db_username,
             "db_password": config.db_password,
+            "individual_entity": config.individual_entity or "Yes",
+            "primary_table": config.primary_table or "Yes",
+            "primary_connection_name": config.primary_connection_name,
             "last_alter_id": config.last_alter_id or 0,
             "total_rows": total_rows
         })
@@ -526,6 +532,9 @@ def update_config(config_data: ConfigSchema, local_db: Session = Depends(get_loc
         config.db_username = config_data.db_username
     if config_data.db_password is not None:
         config.db_password = config_data.db_password
+    config.individual_entity = config_data.individual_entity or "Yes"
+    config.primary_table = "Yes" if config.individual_entity == "Yes" else (config_data.primary_table or "Yes")
+    config.primary_connection_name = None if (config.individual_entity == "Yes" or config.primary_table == "Yes") else config_data.primary_connection_name
     if config_data.dynamic_filters:
         config.dynamic_filters = json.dumps(config_data.dynamic_filters)
     local_db.add(config)
@@ -586,6 +595,9 @@ def modify_config(connection_name: str, config_data: ConfigSchema, local_db: Ses
         config.db_username = config_data.db_username
     if config_data.db_password is not None:
         config.db_password = config_data.db_password
+    config.individual_entity = config_data.individual_entity or "Yes"
+    config.primary_table = "Yes" if config.individual_entity == "Yes" else (config_data.primary_table or "Yes")
+    config.primary_connection_name = None if (config.individual_entity == "Yes" or config.primary_table == "Yes") else config_data.primary_connection_name
     import json
     config.scheduler_timing = config_data.scheduler_timing
     config.individual_entity = config_data.individual_entity if config_data.individual_entity is not None else True

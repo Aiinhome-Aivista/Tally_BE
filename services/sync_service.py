@@ -115,11 +115,30 @@ class SyncService:
                 
             last_alter_id = config.last_alter_id or 0
             
-            # Dynamically fetch max alter ID from the actual data table with company_name filter
-            db_max_alter_id = self.db_engine.get_max_alter_id(report_name, company_name=config.company_name)
-            if db_max_alter_id > last_alter_id:
-                last_alter_id = db_max_alter_id
-                logger.info(f"Using actual max alter ID {last_alter_id} from database table for company {config.company_name}.")
+            # If this is a dependent child table (individual_entity='No' and primary_table='No'),
+            # use the start last_alter_id from its Primary Table connection to prevent data mismatch.
+            is_child_table = (
+                (getattr(config, "individual_entity", "Yes") or "Yes").strip().lower() == "no"
+                and (getattr(config, "primary_table", "Yes") or "Yes").strip().lower() == "no"
+                and bool(getattr(config, "primary_connection_name", None))
+            )
+            if is_child_table:
+                primary_cfg = local_db.query(SyncConfig).filter(
+                    SyncConfig.connection_name == config.primary_connection_name
+                ).first()
+                if primary_cfg:
+                    last_alter_id = primary_cfg.last_alter_id or 0
+                    p_report = primary_cfg.report_name or report_name
+                    p_db_max = self.db_engine.get_max_alter_id(p_report, company_name=primary_cfg.company_name)
+                    if p_db_max > last_alter_id:
+                        last_alter_id = p_db_max
+                    logger.info(f"Child table '{config.connection_name}' using Primary '{primary_cfg.connection_name}' start Alter ID: {last_alter_id}")
+            else:
+                # Dynamically fetch max alter ID from the actual data table with company_name filter
+                db_max_alter_id = self.db_engine.get_max_alter_id(report_name, company_name=config.company_name)
+                if db_max_alter_id > last_alter_id:
+                    last_alter_id = db_max_alter_id
+                    logger.info(f"Using actual max alter ID {last_alter_id} from database table for company {config.company_name}.")
                 
             effective_start_alter_id = last_alter_id
             orig_xml = (test_data_dict.get('request_xml') if test_data_dict and test_data_dict.get('request_xml') else config.request_xml) or ""
